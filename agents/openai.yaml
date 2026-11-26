@@ -1,0 +1,4 @@
+interface:
+  display_name: "Quick Server"
+  short_description: "通过 SSH 初始化 Linux AI 开发环境，保留已有环境并配置用户级代理"
+  default_prompt: "使用 $quick-server 通过 SSH 连接我指定的 Linux 服务器，实际完成 AI 开发环境配置并验证结果。"
