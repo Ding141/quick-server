@@ -1,13 +1,16 @@
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -30,6 +33,12 @@ SAMPLE = b'''proxies:
     password: test-only
 '''
 URI = b'ss://' + base64.urlsafe_b64encode(b'aes-128-gcm:test-only').rstrip(b'=') + b'@127.0.0.1:9#sample\n'
+LABEL_NAME = '剩余流量：10 GB'
+MIXED_NODES = json.dumps({'proxies': [
+    {'name': name, 'type': 'ss', 'server': '127.0.0.1', 'port': 9,
+     'cipher': 'aes-128-gcm', 'password': 'test-only'}
+    for name in (LABEL_NAME, '套餐到期：2030-01-01', '香港01', '日本01')
+]}, ensure_ascii=False).encode('utf-8')
 
 
 class PrivateFiles(unittest.TestCase):
@@ -55,6 +64,8 @@ class PrivateFiles(unittest.TestCase):
     def test_terminal_escape(self):
         self.assertNotIn('\x1b', common.safe_name('node\x1b[2J\n'))
         self.assertNotIn('\n', common.safe_name('node\n'))
+        self.assertEqual(common.safe_name('香港01 🇭🇰'), '香港01 🇭🇰')
+        self.assertEqual(common.safe_name('节点\u202e'), '节点\\u202e')
 
     def test_plain_http_refused(self):
         with self.assertRaises(common.SafeError):
@@ -133,6 +144,38 @@ class ProxyConfiguration(unittest.TestCase):
         self.assertNotIn('secretpath', output.getvalue())
         self.assertNotIn('secretvalue', output.getvalue())
 
+    def test_display_names_and_selection_use_the_same_filtered_order(self):
+        nodes = [proxyctl.NODE_PREFIX + n for n in (LABEL_NAME, '香港01', '日本01')]
+        output = io.StringIO()
+        with mock.patch.object(self.manager, 'provider_names', return_value=nodes):
+            choices = self.manager.nodes()
+            with contextlib.redirect_stdout(output), mock.patch('builtins.input', return_value='2'):
+                self.assertEqual(proxyctl.choose_node(None, choices), nodes[2])
+        self.assertIn('  1  香港01', output.getvalue())
+        self.assertNotIn(LABEL_NAME, output.getvalue())
+        self.assertNotIn(proxyctl.NODE_PREFIX, output.getvalue())
+        self.assertEqual(proxyctl.choose_node('香港01', choices), nodes[1])
+        self.assertEqual(proxyctl.choose_node(nodes[1], choices), nodes[1])
+        self.assertEqual(proxyctl.choose_node('2', choices), nodes[2])
+        self.assertEqual(proxyctl.choose_node('0', choices), proxyctl.AUTO)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch('builtins.input', return_value=''):
+            self.assertIsNone(proxyctl.choose_node(None, choices))
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch('builtins.input', return_value='proxy_test'):
+            with self.assertRaisesRegex(common.SafeError, 'proxy_test'):
+                proxyctl.choose_node(None, choices)
+
+    def test_subscription_labels_are_displayed_apart_from_the_current_node(self):
+        common.save_json(self.manager.subscription, {'url': 'https://example.invalid/sub', 'updated': 0})
+        label, node = [proxyctl.NODE_PREFIX + n for n in (LABEL_NAME, '香港01')]
+        groups = {'proxies': {proxyctl.GROUP: {'now': proxyctl.AUTO}, proxyctl.AUTO: {'now': node}}}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch('proxyctl.api', return_value=groups), \
+             mock.patch.object(self.manager, 'provider_names', return_value=[label, node]):
+            self.manager.sub_info(live=True)
+            self.manager.current()
+        self.assertIn('订阅信息  ' + LABEL_NAME, output.getvalue())
+        self.assertIn('当前节点  香港01（自动选择）', output.getvalue())
+
     def test_no_proxy_merges_case_variants(self):
         output = io.StringIO()
         # Windows environment keys are case-insensitive; emulate the Linux mapping.
@@ -172,6 +215,19 @@ class ProxyConfiguration(unittest.TestCase):
     def test_ip_requires_subscription(self):
         with self.assertRaises(common.SafeError):
             self.manager.ip()
+
+    def test_ip_uses_the_selected_provider_node_when_absent_from_global_proxies(self):
+        common.atomic_write(self.manager.provider, MIXED_NODES)
+        node = proxyctl.NODE_PREFIX + '香港01'
+        groups = {'proxies': {proxyctl.GROUP: {'now': proxyctl.AUTO}, proxyctl.AUTO: {'now': node}}}
+        output = io.StringIO()
+        with mock.patch('proxyctl.api', return_value=groups), \
+             mock.patch.object(self.manager, 'provider_names', return_value=[node]), \
+             mock.patch('proxyctl.fetch', return_value=b'192.0.2.10') as fetch, \
+             contextlib.redirect_stdout(output):
+            self.manager.ip()
+        self.assertIn('192.0.2.10', output.getvalue())
+        self.assertEqual(fetch.call_args[1]['proxy'], 'http://127.0.0.1:' + str(self.manager.state['port']))
 
     def test_pid_reuse_is_not_our_process(self):
         common.save_json(self.manager.pid_file, {'pid': 123, 'identity': 'old'})
@@ -261,6 +317,125 @@ class InstallHelpers(unittest.TestCase):
             self.assertIn('# existing conda init', path.read_text())
             self.assertEqual(len(list(path.parent.glob('.bashrc.bak.*'))), 1)
 
+    def test_npm_fallback_extracts_only_the_integrity_checked_binary(self):
+        asset = b'example native binary'
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            member = tarfile.TarInfo('package/claude')
+            member.size = len(asset)
+            archive.addfile(member, io.BytesIO(asset))
+        tar = buffer.getvalue()
+        metadata = {'name': '@anthropic-ai/claude-code-linux-x64', 'version': '2.1.0', 'dist': {
+            'tarball': 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.0.tgz',
+            'integrity': 'sha512-' + base64.b64encode(hashlib.sha512(tar).digest()).decode('ascii'),
+        }}
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / 'claude'
+            with mock.patch.object(setup, 'download', side_effect=[json.dumps(metadata).encode(), tar + b'altered']):
+                with self.assertRaises(common.SafeError):
+                    setup.extract_claude_npm('2.1.0', 'linux-x64', binary)
+            self.assertFalse(binary.exists())
+            with mock.patch.object(setup, 'download', side_effect=[json.dumps(metadata).encode(), tar]):
+                setup.extract_claude_npm('2.1.0', 'linux-x64', binary)
+            self.assertEqual(binary.read_bytes(), asset)
+
+    def test_local_claude_bundle_reaches_the_signed_binary_installer_without_network(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / 'bundle'
+            bundle.mkdir()
+            raw = b'example native binary'
+            manifest = {'version': '2.1.0', 'manifestSignatureEnforcement': True, 'platforms': {
+                'linux-x64': {'binary': 'claude', 'checksum': common.digest(raw)}
+            }}
+            (bundle / 'version.txt').write_text('2.1.0\n')
+            (bundle / 'manifest.json').write_bytes(json.dumps(manifest).encode())
+            (bundle / 'manifest.json.sig').write_bytes(b'signature fixture')
+            (bundle / 'claude-code.asc').write_bytes(b'key fixture')
+            (bundle / 'claude').write_bytes(raw)
+            with mock.patch.object(setup, 'CONFIG', Path(temp)), \
+                 mock.patch.object(setup.platform, 'machine', return_value='x86_64'), \
+                 mock.patch.object(setup.shutil, 'which', return_value='gpg'), \
+                 mock.patch.object(setup, 'verify_claude_manifest') as verify, \
+                 mock.patch.object(setup, 'download') as download, \
+                 mock.patch.object(setup, 'publish_claude_binary', return_value=('claude', '2.1.0 (Claude Code)')) as publish:
+                result = setup.install_claude_release(bundle)
+            verify.assert_called_once()
+            download.assert_not_called()
+            self.assertEqual(publish.call_args[0][1:], ('2.1.0', common.digest(raw)))
+            self.assertEqual(result['version'], '2.1.0 (Claude Code)')
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Requires a Linux shell and controlling TTY')
+class ShellEntryPoints(unittest.TestCase):
+    def test_bootstrap_reuses_miniconda_missing_from_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home, tools, source = root / 'home', root / 'bin', root / 'scripts'
+            for directory in (tools, source):
+                directory.mkdir()
+            runtime = home / 'miniconda3/bin/python3'
+            runtime.parent.mkdir(parents=True)
+            runtime.symlink_to(sys.executable)
+            for name in ('uname', 'dirname', 'id'):
+                (tools / name).symlink_to(shutil.which(name))
+            for name in ('curl', 'wget', 'git', 'jq', 'unzip', 'tar', 'gzip', 'locale', 'gpg'):
+                (tools / name).symlink_to(shutil.which('true'))
+            shutil.copy2(setup.SCRIPTS / 'bootstrap.sh', source)
+            (source / 'setup.py').write_text('import sys\nprint(sys.executable)\n')
+            result = subprocess.run(
+                [shutil.which('bash'), str(source / 'bootstrap.sh')], capture_output=True, text=True,
+                env={'HOME': str(home), 'PATH': str(tools)}, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(str(runtime), result.stdout)
+            self.assertNotIn('Missing base tools', result.stdout)
+
+    def test_import_prompt_reads_from_controlling_tty_without_echo(self):
+        import errno
+        import pty
+        import select
+        import time
+
+        with tempfile.TemporaryDirectory() as home:
+            args = [sys.executable, '-B', str(setup.SCRIPTS / 'proxyctl.py'), 'import']
+            env = dict(os.environ, HOME=home, PYTHONIOENCODING='utf-8')
+            noninteractive = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                            env=env, start_new_session=True, timeout=5)
+            self.assertEqual(noninteractive.returncode, 2)
+            self.assertIn(b'--stdin', noninteractive.stderr)
+
+            pid, tty = pty.fork()
+            if pid == 0:
+                os.execve(args[0], args, env)
+            data = bytearray()
+            dummy = b'not-a-subscription-tty-fixture'
+            prompt = '输入隐藏'.encode()
+            sent = False
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select([tty], [], [], max(0, deadline - time.monotonic()))
+                    if not ready:
+                        break
+                    try:
+                        chunk = os.read(tty, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if not sent and prompt in data:
+                        os.write(tty, dummy + b'\n')
+                        sent = True
+                self.assertTrue(sent, data.decode(errors='replace'))
+                self.assertNotIn(dummy, data)
+                self.assertIn('请输入 HTTPS'.encode(), data)
+            finally:
+                os.close(tty)
+                os.waitpid(pid, 0)
+
 
 @unittest.skipUnless(os.environ.get('MIHOMO_TEST_BINARY'), 'Set MIHOMO_TEST_BINARY for official-core integration tests')
 class RealMihomo(unittest.TestCase):
@@ -286,6 +461,41 @@ class RealMihomo(unittest.TestCase):
             self.assertFalse(conf['allow-lan'])
             self.assertNotEqual(conf['mixed-port'], 6666)
             self.assertFalse(conf['tun']['enable'])
+
+    def test_metadata_is_available_to_status_but_excluded_from_both_groups(self):
+        with proxyctl.isolated_core(self.binary, MIXED_NODES, self.temp.name) as (state, nodes):
+            names = {proxyctl.NODE_PREFIX + name for name in ('香港01', '日本01')}
+            self.assertEqual({node['name'] for node in nodes}, names)
+            for group in (proxyctl.GROUP, proxyctl.AUTO):
+                members = set(proxyctl.api(state, '/proxies/' + group)['all'])
+                self.assertEqual(members - {proxyctl.AUTO}, names)
+            provider = proxyctl.api(state, '/providers/proxies/' + proxyctl.PROVIDER)
+            self.assertIn(proxyctl.NODE_PREFIX + LABEL_NAME, [p['name'] for p in provider['proxies']])
+
+    def test_legacy_config_is_migrated_without_downloading_subscription(self):
+        manager = proxyctl.Manager(Path(self.temp.name) / 'home')
+        manager.initialize(self.binary)
+        manager.install_subscription('https://example.invalid/sub', MIXED_NODES)
+        config = common.read_json(manager.config)
+        for group in config['proxy-groups']:
+            group.pop('exclude-filter')
+        common.save_json(manager.config, config)
+        manager.state['config_sha256'] = common.digest(manager.config.read_bytes())
+        common.save_json(manager.state_path, manager.state)
+        private_before = (manager.provider.read_bytes(), manager.subscription.read_bytes(), manager.state['secret'])
+        proc = proxyctl.core_process([self.binary, '-d', str(manager.root), '-f', str(manager.config)])
+        try:
+            manager.wait_ready()
+            excluded = proxyctl.NODE_PREFIX + LABEL_NAME
+            proxyctl.api(manager.state, '/proxies/' + proxyctl.GROUP, 'PUT', {'name': excluded})
+            with mock.patch('proxyctl.fetch', side_effect=AssertionError('upgrade downloaded the subscription')):
+                manager.initialize(self.binary)
+            self.assertEqual(proxyctl.api(manager.state, '/proxies/' + proxyctl.GROUP)['now'], proxyctl.AUTO)
+            self.assertNotIn(excluded, proxyctl.api(manager.state, '/proxies/' + proxyctl.AUTO)['all'])
+            self.assertEqual((manager.provider.read_bytes(), manager.subscription.read_bytes(), manager.state['secret']),
+                             private_before)
+        finally:
+            proxyctl.terminate(proc)
 
     def test_invalid_payload_preserves_good_subscription(self):
         manager = proxyctl.Manager(Path(self.temp.name) / 'home')

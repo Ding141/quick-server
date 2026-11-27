@@ -189,5 +189,6 @@ def file_lock(path, seconds=120):
 
 
 def safe_name(value):
-    # Escape terminal control sequences as well as newlines in untrusted node names.
-    return json.dumps(str(value), ensure_ascii=True)
+    # Preserve printable Unicode and make control characters visible on one line.
+    return ''.join(ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
+                   for ch in str(value))

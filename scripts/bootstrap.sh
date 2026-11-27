@@ -9,6 +9,24 @@ if [ "$(uname -s)" != Linux ]; then
 fi
 base_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export PATH="$HOME/.local/bin:$PATH"
+compatible_python() {
+    "$1" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1
+}
+if ! compatible_python python3; then
+    # Noninteractive SSH shells may omit the environment supplied by the image.
+    python_candidates=("$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3"
+                       /opt/conda/bin/python3 /usr/local/bin/python3 /usr/bin/python3)
+    if [ -n "${CONDA_PREFIX:-}" ]; then
+        python_candidates=("$CONDA_PREFIX/bin/python3" "${python_candidates[@]}")
+    fi
+    for candidate in "${python_candidates[@]}"; do
+        if [ -x "$candidate" ] && compatible_python "$candidate"; then
+            export PATH="${candidate%/*}:$PATH"
+            printf 'Using existing Python runtime: %s\n' "$candidate"
+            break
+        fi
+    done
+fi
 priv=()
 if [ "$(id -u)" -ne 0 ]; then
     if command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
@@ -64,7 +82,7 @@ if ! command -v python3 >/dev/null; then
     printf '%s\n' 'Python 3 is unavailable: provision a distro python3 package using trusted repositories, then rerun. Existing Python/Conda was not changed.' >&2
     exit 2
 fi
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || {
+compatible_python python3 || {
     printf '%s\n' 'Python >= 3.8 is required for helpers. Use an existing compatible interpreter; do not replace system Python.' >&2
     exit 2
 }

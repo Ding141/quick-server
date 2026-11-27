@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Idempotent Linux setup; every independent stage produces a redacted result."""
+import argparse
+import base64
 import gzip
+import hashlib
+import io
 import json
 import locale
 import os
@@ -12,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.parse
 
@@ -23,6 +28,10 @@ HOME = Path.home()
 CONFIG = HOME / '.config/quick-server'
 RUNTIME = HOME / '.local/share/quick-server/scripts'
 REPORT = {}
+CLAUDE_RELEASES = 'https://downloads.claude.ai/claude-code-releases'
+CLAUDE_SIGNING_KEY = 'https://downloads.claude.ai/keys/claude-code.asc'
+CLAUDE_FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
+CLAUDE_ASSET_LIMIT = 512 * 1024 * 1024
 
 
 def run(args, timeout=30, env=None):
@@ -168,7 +177,7 @@ def configure_shell():
     if wrapper.exists() and '# quick-server managed' not in wrapper.read_text():
         raise SafeError('Existing ~/proxy_import.sh preserved; invoke proxyctl.py import directly')
     owned_write(wrapper, '#!/usr/bin/env bash\n# quick-server managed\nset +x\numask 077\nexec ' +
-                 shlex.quote(sys.executable) + ' ' + shlex.quote(str(RUNTIME / 'proxyctl.py')) + ' import\n',
+                 shlex.quote(sys.executable) + ' ' + shlex.quote(str(RUNTIME / 'proxyctl.py')) + ' import "$@"\n',
                  mode=0o700)
     if selected:
         os.environ['LANG'] = selected
@@ -221,7 +230,13 @@ def download(urls, limit=32 * 1024 * 1024):
     raise SafeError('Official download endpoints unavailable; other setup tasks continue')
 
 
-def install_cli(name):
+def install_cli(name, release_dir=None):
+    existing = shutil.which(name)
+    existing_version = version(existing) if existing else None
+    if existing_version:
+        return {'path': existing, 'version': existing_version, 'action': 'preserved'}
+    if name == 'claude' and release_dir is not None:
+        return install_claude_release(release_dir)
     try:
         return install_cli_script(name)
     except SafeError:
@@ -231,9 +246,6 @@ def install_cli(name):
 
 
 def install_cli_script(name):
-    existing = shutil.which(name)
-    if existing and version(existing):
-        return {'path': existing, 'version': version(existing), 'action': 'preserved'}
     if platform.machine().lower() not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
         raise SafeError('Official native CLI does not support this CPU architecture')
     if name == 'codex':
@@ -268,55 +280,161 @@ def install_cli_script(name):
     raise SafeError('Official native installer failed; no login or permission settings changed')
 
 
-def install_claude_release():
-    """Official CDN fallback when the claude.ai installer entrypoint is unavailable."""
+def verify_claude_manifest(stage, key, manifest, signature):
+    atomic_write(stage / 'key.asc', key)
+    atomic_write(stage / 'manifest.json', manifest)
+    atomic_write(stage / 'manifest.json.sig', signature)
+    # Dearmor into an isolated public keyring without importing through gpg-agent.
+    gpg = ['gpg', '--batch', '--no-autostart', '--homedir', str(private_dir(stage / 'keyring'))]
+    keyring = str(stage / 'anthropic.gpg')
+    converted = run(gpg + ['--dearmor', '--output', keyring, str(stage / 'key.asc')])
+    verified = run(gpg + ['--no-default-keyring', '--keyring', keyring, '--status-fd', '1', '--verify',
+                          str(stage / 'manifest.json.sig'), str(stage / 'manifest.json')])
+    if converted.returncode or verified.returncode or not any(
+            line.startswith('[GNUPG:] VALIDSIG ') and CLAUDE_FINGERPRINT in line.split()
+            for line in verified.stdout.splitlines()):
+        raise SafeError('Claude release signature verification failed; check current official signing key')
+
+
+def extract_claude_npm(release, target_platform, binary):
+    name = 'claude-code-' + target_platform
+    package = '@anthropic-ai/' + name
+    registry = 'https://registry.npmjs.org'
+    metadata = json.loads(download([f'{registry}/@anthropic-ai%2F{name}/{release}'], limit=2 * 1024 * 1024))
+    tarball = f'{registry}/{package}/-/{name}-{release}.tgz'
+    dist = metadata.get('dist', {})
+    if metadata.get('name') != package or metadata.get('version') != release or dist.get('tarball') != tarball:
+        raise SafeError('Unexpected official Claude npm platform package metadata')
+    integrity = dist.get('integrity', '')
+    if not isinstance(integrity, str) or not any(item.startswith('sha512-') for item in integrity.split()):
+        raise SafeError('Official Claude npm platform package is missing SHA-512 integrity')
+    data = download([tarball], limit=CLAUDE_ASSET_LIMIT)
+    actual = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode('ascii')
+    if actual not in integrity.split():
+        raise SafeError('Claude npm platform package integrity check failed')
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+            member = archive.getmember('package/claude')
+            if not member.isfile() or not 0 < member.size <= CLAUDE_ASSET_LIMIT:
+                raise SafeError('Unexpected Claude executable in official npm platform package')
+            with archive.extractfile(member) as source, binary.open('wb') as target:
+                shutil.copyfileobj(source, target)
+    except (KeyError, tarfile.TarError):
+        raise SafeError('Claude executable could not be read from the official npm platform package') from None
+
+
+def sha256_file(path):
+    sha = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def publish_claude_binary(binary, release, checksum):
+    if sha256_file(binary) != checksum:
+        raise SafeError('Claude binary checksum mismatch')
+    binary.chmod(0o700)
+    actual = version(str(binary))
+    if not actual or actual.split()[0] != release:
+        raise SafeError('Verified Claude binary did not report the expected version on this Linux runtime')
+
+    versions = HOME / '.local/share/claude/versions'
+    launcher = HOME / '.local/bin/claude'
+    versions.mkdir(parents=True, exist_ok=True)
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    if (launcher.is_symlink() and launcher.resolve().parent != versions.resolve()) or (
+            not launcher.is_symlink() and launcher.exists()):
+        raise SafeError('Existing Claude launcher preserved; resolve the conflict before rerunning')
+
+    installed = versions / release
+    if not installed.exists() and not installed.is_symlink():
+        with tempfile.TemporaryDirectory(prefix='.claude-version-', dir=str(versions)) as temp:
+            staged = Path(temp) / 'claude'
+            shutil.copy2(binary, staged)
+            try:
+                os.link(staged, installed)
+            except FileExistsError:
+                pass  # The native updater may have published the same release.
+    if installed.is_symlink() or not installed.is_file() or sha256_file(installed) != checksum:
+        raise SafeError('Existing Claude version does not match the verified release; preserved')
+    installed.chmod(0o700)
+    if launcher.is_symlink():
+        if launcher.resolve().parent != versions.resolve():
+            raise SafeError('Existing Claude launcher preserved; resolve the conflict before rerunning')
+        with tempfile.TemporaryDirectory(prefix='.claude-link-', dir=str(launcher.parent)) as temp:
+            staged = Path(temp) / 'claude'
+            staged.symlink_to(installed)
+            os.replace(staged, launcher)
+    else:
+        try:
+            launcher.symlink_to(installed)
+        except FileExistsError:
+            raise SafeError('Existing Claude launcher preserved; resolve the conflict before rerunning') from None
+    return str(launcher), actual
+
+
+def install_claude_release(release_dir=None):
+    """Use the official stable release, optionally with metadata fetched on the client."""
     arch = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine().lower())
     if not arch:
         raise SafeError('Claude native release does not support this CPU')
     target_platform = 'linux-' + arch
     if Path('/etc/alpine-release').exists() or any(Path('/lib').glob('ld-musl-*.so.1')):
         target_platform += '-musl'
-    base = 'https://downloads.claude.ai/claude-code-releases'
-    release = download([base + '/stable'], limit=4096).decode().strip()
-    if not re.fullmatch(r'\d+\.\d+\.\d+', release):
+    def metadata(name, url, limit):
+        if release_dir is None:
+            return download([url], limit=limit)
+        try:
+            with (release_dir / name).open('rb') as stream:
+                data = stream.read(limit + 1)
+        except OSError:
+            raise SafeError('Claude release directory is missing required metadata') from None
+        if len(data) > limit:
+            raise SafeError('Claude release metadata exceeds the size limit')
+        return data
+
+    release = metadata('version.txt', CLAUDE_RELEASES + '/stable', 4096).decode('ascii').strip()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', release):
         raise SafeError('Unrecognized official Claude stable version')
-    raw_manifest = download([base + '/' + release + '/manifest.json'], limit=2 * 1024 * 1024)
+    release_url = CLAUDE_RELEASES + '/' + release
+    raw_manifest = metadata('manifest.json', release_url + '/manifest.json', 2 * 1024 * 1024)
     manifest = json.loads(raw_manifest)
+    if manifest.get('version', release) != release:
+        raise SafeError('Claude manifest version does not match the requested stable release')
     entry = manifest.get('platforms', {}).get(target_platform, {})
     expected = entry.get('checksum', '')
     if not re.fullmatch(r'[a-fA-F0-9]{64}', expected) or entry.get('binary') != 'claude':
         raise SafeError('Missing platform checksum in official Claude manifest')
     with tempfile.TemporaryDirectory(prefix='claude-release-', dir=str(CONFIG)) as temp:
         stage = private_dir(temp)
-        if shutil.which('gpg'):
-            key = download(['https://downloads.claude.ai/keys/claude-code.asc'], limit=65536)
-            signature = download([base + '/' + release + '/manifest.json.sig'], limit=65536)
-            atomic_write(stage / 'key.asc', key)
-            atomic_write(stage / 'manifest.json', raw_manifest)
-            atomic_write(stage / 'manifest.json.sig', signature)
-            gpg = ['gpg', '--batch', '--homedir', str(private_dir(stage / 'keyring'))]
-            imported = run(gpg + ['--import', str(stage / 'key.asc')])
-            verified = run(gpg + ['--status-fd', '1', '--verify', str(stage / 'manifest.json.sig'), str(stage / 'manifest.json')])
-            fingerprint = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
-            if imported.returncode or verified.returncode or not any(
-                    line.startswith('[GNUPG:] VALIDSIG ') and fingerprint in line.split()
-                    for line in verified.stdout.splitlines()):
-                raise SafeError('Claude release signature verification failed; check current official signing key')
-        elif manifest.get('manifestSignatureEnforcement'):
+        signed = bool(shutil.which('gpg'))
+        if signed:
+            key = metadata('claude-code.asc', CLAUDE_SIGNING_KEY, 65536)
+            signature = metadata('manifest.json.sig', release_url + '/manifest.json.sig', 65536)
+            verify_claude_manifest(stage, key, raw_manifest, signature)
+        elif release_dir is not None or manifest.get('manifestSignatureEnforcement'):
             raise SafeError('Official Claude release requires signature verification; install distro gnupg and rerun')
-        raw = download([base + '/' + release + '/' + target_platform + '/claude'], limit=512 * 1024 * 1024)
-        if digest(raw) != expected.lower():
-            raise SafeError('Claude binary checksum mismatch')
         binary = stage / 'claude'
-        atomic_write(binary, raw, mode=0o700)
-        if not version(str(binary)):
-            raise SafeError('Official Claude binary cannot run on this Linux runtime')
-        # The binary's own native installer maintains its normal version layout.
-        installed = run([str(binary), 'install', 'stable'], timeout=480)
-        path = shutil.which('claude')
-        if installed.returncode or not path or not version(path):
-            raise SafeError('Official Claude CDN fallback could not complete native installation')
-        return {'path': path, 'version': version(path), 'action': 'installed via official signed/checksummed CDN'}
+        bundled = release_dir / 'claude' if release_dir is not None else None
+        if bundled is not None and bundled.is_file():
+            if bundled.stat().st_size > CLAUDE_ASSET_LIMIT:
+                raise SafeError('Claude release binary exceeds the size limit')
+            shutil.copyfile(bundled, binary)
+            source = 'local release bundle'
+        else:
+            try:
+                raw = download([f'{release_url}/{target_platform}/claude'], limit=CLAUDE_ASSET_LIMIT)
+            except SafeError:
+                if not signed:
+                    raise SafeError('Claude npm fallback requires GPG to verify the official release manifest') from None
+                extract_claude_npm(release, target_platform, binary)
+                source = 'official npm platform package'
+            else:
+                atomic_write(binary, raw)
+                source = 'official CDN'
+        path, actual = publish_claude_binary(binary, release, expected.lower())
+        return {'path': path, 'version': actual, 'action': 'installed via ' + source}
 
 
 def select_asset(assets, machine):
@@ -435,7 +553,7 @@ def verify():
 test "$(locale charmap 2>/dev/null | tr '[:lower:]' '[:upper:]' | tr -d '-')" = UTF8 || exit 11
 command -v codex >/dev/null && codex --version >/dev/null 2>&1 || exit 12
 command -v claude >/dev/null && claude --version >/dev/null 2>&1 || exit 13
-for c in proxy_on proxy_off proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors; do
+for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors; do
     command -v "$c" >/dev/null || exit 14
 done
 test -z "${http_proxy-}${https_proxy-}${HTTP_PROXY-}${HTTPS_PROXY-}${all_proxy-}${ALL_PROXY-}" || exit 15
@@ -460,6 +578,10 @@ test -z "${http_proxy-}${https_proxy-}${HTTP_PROXY-}${HTTPS_PROXY-}${all_proxy-}
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--claude-release-dir', type=Path,
+                        help='Private directory containing verified Claude release input files')
+    args = parser.parse_args()
     if platform.system() != 'Linux':
         raise SafeError('Run bootstrap.sh on a Linux target')
     os.umask(0o077)
@@ -473,7 +595,7 @@ def main():
         step('mihomo', configure_proxy)
         step('mirrors', configure_mirrors)
         step('codex', lambda: install_cli('codex'))
-        step('claude', lambda: install_cli('claude'))
+        step('claude', lambda: install_cli('claude', args.claude_release_dir))
         step('verification', verify)
     print('Private report: ' + str(CONFIG / 'report.json'))
     print('Import subscription: ~/proxy_import.sh')

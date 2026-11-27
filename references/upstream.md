@@ -3,7 +3,29 @@
 实施时核对当前官方版本与接口，不将创建时版本硬编码为“最新版”。
 
 - Codex：[官方仓库与独立安装](https://github.com/openai/codex)、[官方安装脚本](https://github.com/openai/codex/blob/main/scripts/install/install.sh)。首选 `https://chatgpt.com/codex/install.sh`，备用同一仓库 raw 脚本；官方安装器提供 OpenAI releases 与 GitHub Releases 回退。
-- Claude Code：[官方 Linux / Alpine 安装与系统要求、签名清单](https://code.claude.com/docs/en/setup)。使用 `https://claude.ai/install.sh`，稳定通道；入口不可达时回退到官方 `https://downloads.claude.ai/claude-code-releases` 的 stable 版本和 manifest，校验二进制摘要；有 GPG 时隔离 keyring 校验官方签名，清单要求签名而缺少 GPG 时明确失败，不跳过校验。签名密钥轮换时先核对上述官方文档。
+- Claude Code 先使用官方安装器的稳定通道。安装入口不可达时使用稳定版清单和官方二进制。若二进制 CDN 不可达，可从官方 npm 平台包提取同版本的原生二进制，校验 npm 包的 SHA-512 和签名清单中的二进制 SHA-256。该路径无需安装 Node.js。签名密钥轮换时核对 [Anthropic 签名文档](https://code.claude.com/docs/en/setup#verify-the-manifest-signature) 与 [官方 npm 安装说明](https://code.claude.com/docs/en/setup#install-with-npm)。
 - Mihomo：[官方 Releases](https://github.com/MetaCubeX/mihomo/releases)、[架构命名说明](https://github.com/MetaCubeX/mihomo/wiki/FAQ)、[provider 配置](https://wiki.metacubex.one/en/config/proxy-providers/)、[YAML/URI/Base64 内容](https://wiki.metacubex.one/en/config/proxy-providers/content/)、[REST API](https://wiki.metacubex.one/en/api/)。x86_64 优先 v1/compatible 构建以兼容较老 GPU 主机 CPU。
 - 国内镜像：[TUNA PyPI](https://mirrors.tuna.tsinghua.edu.cn/help/pypi/)、[TUNA Conda](https://mirrors.tuna.tsinghua.edu.cn/help/anaconda/)、[USTC Ubuntu](https://mirrors.ustc.edu.cn/help/ubuntu.html)、[USTC Debian](https://mirrors.ustc.edu.cn/help/debian.html)、[npmmirror 维护方 cnpm](https://github.com/cnpm/binary-mirror-config)。具体仓库/架构/发行版必须实测；不把不存在的 Conda channel 替换为其他 channel。
 - 配置优先级：[uv](https://docs.astral.sh/uv/concepts/configuration-files/)、[pip](https://pip.pypa.io/en/stable/topics/configuration/)、[npm](https://docs.npmjs.com/cli/configuring-npm/npmrc)、[Hugging Face](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)。
+
+## Claude Code 签名清单回退
+
+当远端连不上 Anthropic CDN 的元数据时，在能访问官方源的本机建临时目录。先取稳定版号，再下载下表中对应的文件。使用完整 HTTPS URL，保持签名清单和签名文件的原始字节。
+
+| 本地文件名 | 官方来源 |
+| --- | --- |
+| `version.txt` | `https://downloads.claude.ai/claude-code-releases/stable` |
+| `manifest.json` | `https://downloads.claude.ai/claude-code-releases/<版本>/manifest.json` |
+| `manifest.json.sig` | `https://downloads.claude.ai/claude-code-releases/<版本>/manifest.json.sig` |
+| `claude-code.asc` | `https://downloads.claude.ai/keys/claude-code.asc` |
+| `claude`（可选） | `https://downloads.claude.ai/claude-code-releases/<版本>/<目标平台>/claude` |
+
+目标平台按远端确定，包括 `linux-x64`、`linux-arm64` 及其 `-musl` 变体。若远端连不上 npm 注册表，也一起上传 `claude`。若远端可以访问 `registry.npmjs.org`，可以只传上面四个元数据文件，让安装器获取同版本官方平台包。安装器在临时 GPG keyring 中校验 Anthropic 的签名，再用清单校验原生二进制。执行目标机器上的命令后，验证 `claude --version`，清理本次创建的本机与远端临时文件。
+
+**在远端运行**
+
+```bash
+bash /path/to/staging/scripts/bootstrap.sh --claude-release-dir /path/to/staging/claude-release
+```
+
+回退安装将已验证的稳定版放入 `~/.local/share/claude/versions/`，并在 `~/.local/bin/claude` 建立启动链接。后续更新沿用 Claude Code 的更新设置。

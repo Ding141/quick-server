@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import signal
@@ -26,11 +27,66 @@ from common import (SafeError, atomic_write, backup, digest, fetch, file_lock,
 GROUP = 'QS-PROXY'
 AUTO = 'QS-AUTO'
 PROVIDER = 'subscription'
+NODE_PREFIX = 'QS-NODE '
+SUBSCRIPTION_LABEL = (
+    r'(?i)^(QS-NODE )?[ \t]*(剩余流量|流量剩余|距离下次重置剩余|下次重置剩余|下次重置|'
+    r'流量重置|套餐到期|套餐有效期|订阅到期|到期时间|remaining (data|traffic|quota)|'
+    r'traffic remaining|next reset|reset in|expiry|expires( at| on)?)[ \t]*[:：]'
+)
+LABEL_PATTERN = re.compile(SUBSCRIPTION_LABEL)
 TEST_URL = 'https://www.gstatic.com/generate_204'
 PRIVATE_NETS = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
                 '169.254.0.0/16', '100.64.0.0/10', '::1/128', 'fc00::/7', 'fe80::/10']
 MIRROR_HOSTS = ['mirrors.tuna.tsinghua.edu.cn', 'pypi.tuna.tsinghua.edu.cn',
                 'mirrors.ustc.edu.cn', 'registry.npmmirror.com']
+PROXY_HELP = '''Quick Server 代理命令
+导入     bash ~/proxy_import.sh
+状态     proxy_status  proxy_sub  proxy_current
+选节点   proxy_nodes  proxy_select [编号或节点名]  proxy_auto
+验证     proxy_test  proxy_ip
+终端开关 proxy_on  proxy_off
+后台服务 proxy_start  proxy_stop  proxy_restart
+更新订阅 proxy_update
+软件源   quick_server_mirrors [check|apply|official]
+
+输入 proxy_select 时可选编号，0 表示自动选择，回车取消。
+proxy_on 只开启当前终端的代理。导入和切换节点后可用 proxy_ip 验证出口。'''
+
+
+def node_name(name):
+    return name[len(NODE_PREFIX):] if name.startswith(NODE_PREFIX) else name
+
+
+def show_nodes(nodes):
+    for index, node in enumerate(nodes, 1):
+        print(f'{index:>3}  {safe_name(node_name(node))}')
+
+
+def node_by_number(value, nodes):
+    if value.isdecimal() and len(value) <= len(str(len(nodes))):
+        index = int(value)
+        if index == 0:
+            return AUTO
+        if 1 <= index <= len(nodes):
+            return nodes[index - 1]
+    raise SafeError('请输入列表中的编号（0 为自动选择）。可运行 proxy_nodes 查看编号，或在 Shell 运行 proxy_test 测速。')
+
+
+def choose_node(value, nodes):
+    if value is not None:
+        matches = [name for name in nodes if value in (name, node_name(name))]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches and value.isdecimal():
+            return node_by_number(value, nodes)
+        raise SafeError('无法匹配节点名。运行 proxy_nodes 查看可用编号和名称。')
+    print('  0  自动选择')
+    show_nodes(nodes)
+    try:
+        value = input('输入节点编号，回车取消：').strip()
+    except EOFError:
+        return None
+    return node_by_number(value, nodes) if value else None
 
 
 def clean_subscription(value):
@@ -41,7 +97,7 @@ def clean_subscription(value):
         parts = urllib.parse.urlsplit(value)
     if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
             or any(ord(c) < 33 for c in value)):
-        raise SafeError('Subscription must be an HTTPS URL (or a Clash install-config link)')
+        raise SafeError('请输入 HTTPS 订阅链接或 Clash 导入链接。')
     return value
 
 
@@ -65,12 +121,14 @@ def config_for(state, provider=None, health=True):
             'type': 'file', 'path': str(provider),
             'health-check': {'enable': health, 'url': TEST_URL, 'interval': 300,
                              'timeout': 5000, 'lazy': True},
-            'override': {'additional-prefix': 'QS-NODE ', 'skip-cert-verify': False},
+            'override': {'additional-prefix': NODE_PREFIX, 'skip-cert-verify': False},
         }}
         config['proxy-groups'] = [
-            {'name': GROUP, 'type': 'select', 'proxies': [AUTO], 'use': [PROVIDER]},
+            {'name': GROUP, 'type': 'select', 'proxies': [AUTO], 'use': [PROVIDER],
+             'exclude-filter': SUBSCRIPTION_LABEL},
             {'name': AUTO, 'type': 'url-test', 'use': [PROVIDER], 'url': TEST_URL,
-             'interval': 300 if health else 86400, 'lazy': True, 'tolerance': 50},
+             'interval': 300 if health else 86400, 'lazy': True, 'tolerance': 50,
+             'exclude-filter': SUBSCRIPTION_LABEL},
         ]
     return config
 
@@ -87,7 +145,7 @@ def api(state, path, method='GET', body=None, timeout=8):
             raw = response.read(8 * 1024 * 1024)
             return json.loads(raw) if raw else {}
     except Exception:
-        raise SafeError('Mihomo localhost API request failed') from None
+        raise SafeError('无法连接本机 Mihomo。可运行 proxy_start 启动服务。') from None
 
 
 def terminate(proc, group=False):
@@ -149,14 +207,14 @@ def isolated_core(binary, raw, parent):
             while time.monotonic() < deadline and proc.poll() is None:
                 try:
                     nodes = api(state, '/providers/proxies/' + PROVIDER, timeout=1).get('proxies', [])
-                    if nodes and all(n['name'].startswith('QS-NODE ') for n in nodes):
-                        found = nodes
+                    if nodes and all(n['name'].startswith(NODE_PREFIX) for n in nodes):
+                        found = [n for n in nodes if not LABEL_PATTERN.match(n['name'])]
                         break
                 except SafeError:
                     pass
                 time.sleep(0.2)
             if not found:
-                raise SafeError('Subscription has no usable nodes or the candidate core could not start')
+                raise SafeError('订阅没有可选节点，或 Mihomo 未能加载订阅。请检查订阅后重试。')
             yield state, found
         finally:
             terminate(proc)
@@ -199,10 +257,7 @@ class Manager:
 
     def initialize(self, binary):
         if self.state:
-            self.assert_owned()
-            if self.state['binary'] != binary:
-                self.state['binary'] = binary
-                save_json(self.state_path, self.state, keep_backup=True)
+            self.refresh_config(binary=binary)
             return
         if self.config.exists():
             raise SafeError('Existing unmanaged quick-server.yaml preserved')
@@ -343,21 +398,43 @@ class Manager:
                    for key, path in self.transaction_files().items()}
         save_json(self.journal, journal)
 
-    def set_direct_hosts(self, hosts):
+    def refresh_config(self, **changes):
         self.assert_owned()
-        if sorted(set(hosts)) == self.state.get('direct_hosts', []):
+        proposed = dict(self.state, **changes)
+        provider = self.provider if self.provider.exists() else None
+        if proposed == self.state and read_json(self.config) == config_for(proposed, provider):
             return
         was_live = self.live()
+        selected = api(self.state, '/proxies/' + GROUP).get('now') if was_live and provider else None
         self.begin_transaction()
         try:
-            self.state['direct_hosts'] = sorted(set(hosts))
+            self.state = proposed
             self.write_config()
             if was_live:
                 self.reload()
+                if provider is not None:
+                    self.restore_selection(selected)
         except Exception:
             self.recover()
-            raise SafeError('Direct mirror rules failed; previous configuration restored') from None
+            raise SafeError('代理配置重载失败，已恢复原有配置。') from None
         self.journal.unlink()
+
+    def set_direct_hosts(self, hosts):
+        values = sorted(set(hosts))
+        if values == self.state.get('direct_hosts', []):
+            self.assert_owned()
+            return
+        self.refresh_config(direct_hosts=values)
+
+    def restore_selection(self, selected):
+        nodes = set(self.nodes())
+        if not nodes:
+            raise SafeError('Mihomo 未能加载可选节点。')
+        for group in (GROUP, AUTO):
+            members = api(self.state, '/proxies/' + group).get('all', [])
+            if nodes.isdisjoint(members) or any(LABEL_PATTERN.match(name) for name in members):
+                raise SafeError('Mihomo 未应用订阅信息过滤。')
+        api(self.state, '/proxies/' + GROUP, 'PUT', {'name': selected if selected in nodes else AUTO})
 
     def install_subscription(self, url, raw):
         self.assert_owned()
@@ -374,14 +451,10 @@ class Manager:
             save_json(self.subscription, {'url': url, 'updated': int(time.time())}, keep_backup=True)
             if was_live:
                 self.reload()
-                nodes = self.nodes()
-                if not nodes:
-                    raise SafeError('New provider did not load')
-                if selected == AUTO or selected in nodes:
-                    api(self.state, '/proxies/' + GROUP, 'PUT', {'name': selected})
+                self.restore_selection(selected)
         except Exception:
             self.recover()
-            raise SafeError('Subscription update failed; previous configuration restored') from None
+            raise SafeError('订阅更新失败，已恢复原有配置。') from None
         self.journal.unlink()
 
     def update(self, url=None):
@@ -396,15 +469,17 @@ class Manager:
                 raw = fetch(url, proxy=route, timeout=20, headers={'User-Agent': 'clash-verge/mihomo'})
                 self.install_subscription(url, raw)
                 save_json(self.data / 'update-result.json', {'ok': True, 'time': int(time.time())})
-                print('Subscription validated and updated.')
+                print('订阅已通过校验并更新。运行 proxy_nodes 查看节点。')
                 return
             except SafeError:
                 continue
         save_json(self.data / 'update-result.json', {'ok': False, 'time': int(time.time()),
                                                     'reason': 'download-or-validation'})
-        raise SafeError('Subscription download/validation failed; previous subscription preserved')
+        raise SafeError('订阅下载或校验失败，已保留原订阅。请检查链接和网络后重试。')
 
-    def nodes(self):
+    def provider_names(self):
+        if not self.provider.exists():
+            return []
         for _ in range(20):
             nodes = api(self.state, '/providers/proxies/' + PROVIDER).get('proxies', [])
             if nodes:
@@ -412,45 +487,62 @@ class Manager:
             time.sleep(0.1)
         return []
 
+    def nodes(self):
+        return [name for name in self.provider_names() if not LABEL_PATTERN.match(name)]
+
     def current(self):
         proxies = api(self.state, '/proxies').get('proxies', {})
         chain, current = [], GROUP
         while current and current not in chain and len(chain) < 20:
             chain.append(current)
             current = proxies.get(current, {}).get('now')
-        print(' -> '.join(safe_name(n) for n in chain))
+        final = chain[-1]
+        if final in (GROUP, AUTO) or LABEL_PATTERN.match(final):
+            label = '等待可用节点'
+        else:
+            label = {'DIRECT': '直连', 'REJECT': '拒绝'}.get(final, safe_name(node_name(final)))
+        mode = '（自动选择）' if AUTO in chain else '（手动选择）' if final.startswith(NODE_PREFIX) else ''
+        print('当前节点  ' + label + mode)
 
-    def sub_info(self):
+    def sub_info(self, live=False):
         value = read_json(self.subscription)
         if not value:
-            print('Subscription: absent; proxy network verification is pending.')
+            print('订阅  未导入。运行 bash ~/proxy_import.sh 导入后验证代理联网。')
             return
         url = value['url']
-        print('Subscription: host=%s fingerprint=%s updated=%s' % (
+        print('订阅来源  %s（指纹 %s）\n订阅更新  %s' % (
             safe_name(urllib.parse.urlsplit(url).hostname), hashlib.sha256(url.encode()).hexdigest()[:12],
             time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(value['updated']))))
+        if live:
+            # The provider keeps these display entries while both routing groups exclude them.
+            labels = [safe_name(node_name(name)) for name in self.provider_names() if LABEL_PATTERN.match(name)]
+            if labels:
+                print('订阅信息  ' + '  |  '.join(labels))
 
     def status(self):
         live = self.live()
-        print('Service: %s; backend=%s' % ('running' if live else 'stopped/unhealthy', self.state.get('backend')))
-        print('Localhost ports: proxy=%s API=%s' % (self.state.get('port'), self.state.get('api_port')))
+        backend = self.state.get('backend') or '未配置'
+        print('代理服务  %s（%s）' % ('运行中' if live else '已停止或未就绪', backend))
+        if self.state:
+            print('本机端口  代理 %s  管理 API %s' % (self.state['port'], self.state['api_port']))
         values = [os.environ.get(k, '') for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY',
                                                  'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')]
         expected = '127.0.0.1:' + str(self.state.get('port'))
-        status = 'off' if not any(values) else ('on (quick-server)' if any(expected in v for v in values) else 'on (other)')
-        print('Current shell proxy: ' + status)
-        self.sub_info()
+        status = '关闭' if not any(values) else ('开启（quick-server）' if any(expected in v for v in values) else '开启（其他代理）')
+        print('当前终端代理  ' + status)
+        self.sub_info(live)
         result = read_json(self.data / 'update-result.json')
         if result:
-            print('Last update: ' + ('OK' if result['ok'] else 'FAILED; previous configuration retained'))
+            print('上次更新  ' + ('成功' if result['ok'] else '失败，已保留原订阅'))
         if live:
             self.current()
 
     def test(self):
         if not self.provider.exists():
-            raise SafeError('No subscription; proxy network verification is pending')
+            raise SafeError('请先运行 bash ~/proxy_import.sh 导入订阅，再测速。')
         # Do not alter the production core's history, including URLTest selection.
         with isolated_core(self.state['binary'], self.provider.read_bytes(), self.data) as (state, nodes):
+            print(f'正在测试 {len(nodes)} 个节点，结果按延迟排序。', flush=True)
             def measure(node):
                 name = node['name']
                 query = urllib.parse.urlencode({'url': TEST_URL, 'timeout': 5000})
@@ -464,7 +556,8 @@ class Manager:
                 results = list(pool.map(measure, nodes))
         results.sort(key=lambda row: (row[1] is None, row[1] or 0, row[0]))
         for name, delay in results:
-            print(('%6d ms' % delay if delay is not None else ' timeout ') + '  ' + safe_name(name))
+            latency = f'{delay:>6.0f} ms' if delay is not None else '超时或不可用'
+            print(latency + '  ' + safe_name(node_name(name)))
 
     def bypass(self):
         values = [os.environ.get('NO_PROXY', ''), os.environ.get('no_proxy', ''),
@@ -476,23 +569,24 @@ class Manager:
 
     def ip(self):
         if not self.provider.exists():
-            raise SafeError('No subscription; proxy network verification is pending')
+            raise SafeError('请先运行 bash ~/proxy_import.sh 导入订阅，再检查出口。')
         proxies = api(self.state, '/proxies').get('proxies', {})
         node, visited = GROUP, set()
         while node in proxies and proxies[node].get('now') and node not in visited:
             visited.add(node)
             node = proxies[node]['now']
-        if node not in proxies or proxies[node].get('type', '').lower() in ('direct', 'reject', 'compatible'):
-            raise SafeError('No proxy node is selected')
+        # The global /proxies map can omit nodes supplied by a file provider.
+        if node not in self.nodes():
+            raise SafeError('当前没有可用的代理节点。运行 proxy_select 选择节点，或用 proxy_test 测速。')
         proxy = 'http://127.0.0.1:' + str(self.state['port'])
         for url in ('https://api.ipify.org', 'https://checkip.amazonaws.com'):
             try:
                 value = fetch(url, proxy=proxy, limit=256, timeout=10).decode().strip()
-                print('Proxy exit IP: ' + str(ipaddress.ip_address(value)))
+                print('代理出口 IP  ' + str(ipaddress.ip_address(value)))
                 return
             except (SafeError, ValueError):
                 continue
-        raise SafeError('Proxy exit IP verification failed')
+        raise SafeError('无法验证代理出口。可运行 proxy_test，或更换节点后重试。')
 
     def supervise(self):
         """One session-independent watchdog; its own lock survives a manager exit."""
@@ -555,7 +649,7 @@ class Manager:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['init', 'start', 'stop', 'restart', 'status', 'sub',
+    parser.add_argument('command', choices=['help', 'init', 'start', 'stop', 'restart', 'status', 'sub',
                         'import', 'update', 'nodes', 'current', 'select', 'auto', 'test', 'ip',
                         'port', 'bypass', 'ready', '_supervise', '_rebind'])
     parser.add_argument('node', nargs='?')
@@ -563,8 +657,11 @@ def main():
     parser.add_argument('--stdin', action='store_true', help='Read secret subscription from stdin, never argv')
     args = parser.parse_args()
     os.umask(0o077)
-    manager = Manager()
     command = args.command
+    if command == 'help':
+        print(PROXY_HELP)
+        return
+    manager = Manager()
     if command == '_supervise':
         manager.supervise()
         return
@@ -577,12 +674,14 @@ def main():
                 # getpass must never fall back to echoing a secret to a captured stream.
                 try:
                     import warnings
-                    with open('/dev/tty', 'r+') as tty:
-                        with warnings.catch_warnings():
-                            warnings.simplefilter('error', getpass.GetPassWarning)
-                            url = getpass.getpass('Paste HTTPS subscription (hidden): ', stream=tty)
+                    # A controlling TTY is not seekable. Let getpass open it for unbuffered I/O.
+                    with open('/dev/tty', 'rb', buffering=0), warnings.catch_warnings():
+                        warnings.simplefilter('error', getpass.GetPassWarning)
+                        url = getpass.getpass('粘贴 HTTPS 订阅链接并回车（输入隐藏）：')
+                except EOFError:
+                    raise SafeError('已取消订阅导入。') from None
                 except (OSError, getpass.GetPassWarning):
-                    raise SafeError('Interactive TTY required; use --stdin with a private input file')
+                    raise SafeError('当前会话没有可用的交互终端。请用 ssh -tt，或用 --stdin 从私有文件导入。') from None
             url = clean_subscription(url)
         with file_lock(manager.data / 'operation.lock'):
             manager.recover()
@@ -604,38 +703,37 @@ def main():
         if command in ('start', 'restart'):
             manager.wait_ready()
             manager.status()
+        elif command == 'stop':
+            print('代理服务已停止。')
         return
     if command == 'status':
         manager.status()
     elif command == 'sub':
-        manager.sub_info()
+        manager.sub_info(manager.live())
     elif command == 'port':
         print(manager.state['port'])
     elif command == 'bypass':
         manager.bypass()
     elif command == 'ready':
         if not manager.live() or not manager.provider.exists():
-            raise SafeError('Start the service and import a subscription before enabling shell proxy')
+            raise SafeError('请先运行 proxy_start 启动服务，并用 bash ~/proxy_import.sh 导入订阅。')
     elif command == 'nodes':
-        for name in manager.nodes():
-            print(safe_name(name))
+        nodes = manager.nodes()
+        if nodes:
+            print(f'可选节点（{len(nodes)} 个），可用 proxy_select <编号或节点名> 切换。')
+            show_nodes(nodes)
+        else:
+            print('暂无可选节点。运行 bash ~/proxy_import.sh 导入订阅。')
     elif command == 'current':
         manager.current()
     elif command in ('select', 'auto'):
         nodes = manager.nodes()
-        name = AUTO if command == 'auto' else args.node
-        if not name:
-            for index, node in enumerate(nodes, 1):
-                print('%d: %s' % (index, safe_name(node)))
-            try:
-                index = int(input('Node number: '))
-                if index < 1:
-                    raise ValueError()
-                name = nodes[index - 1]
-            except (ValueError, IndexError, EOFError):
-                raise SafeError('Invalid node number')
-        if name != AUTO and name not in nodes:
-            raise SafeError('Unknown node name')
+        if not nodes:
+            raise SafeError('暂无可选节点。运行 bash ~/proxy_import.sh 导入订阅。')
+        name = AUTO if command == 'auto' else choose_node(args.node, nodes)
+        if name is None:
+            print('已取消节点选择。')
+            return
         api(manager.state, '/proxies/' + GROUP, 'PUT', {'name': name})
         manager.current()
     elif command == 'test':
@@ -653,5 +751,5 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception:
-        print('quick-server: operation failed; private state preserved (details suppressed)', file=sys.stderr)
+        print('quick-server: 操作失败。可运行 proxy_status 检查服务。', file=sys.stderr)
         sys.exit(2)
