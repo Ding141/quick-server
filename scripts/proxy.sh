@@ -45,6 +45,8 @@ proxy_restart() { _qs_python restart; }
 proxy_status() { _qs_python status; }
 proxy_sub() { _qs_python sub; }
 proxy_update() { _qs_python update; }
+proxy_clear() { _qs_python clear "$@"; }
+proxy_codex() { _qs_python codex "$@"; }
 proxy_nodes() { _qs_python nodes; }
 proxy_current() { _qs_python current; }
 proxy_select() { _qs_python select "$@"; }

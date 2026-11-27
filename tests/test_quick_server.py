@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -12,10 +13,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import codex_proxy
 import common
 import mirrors
 import proxyctl
@@ -202,6 +206,55 @@ class ProxyConfiguration(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertFalse(self.manager.journal.exists())
 
+    def test_update_accepts_subscription_specific_user_agents(self):
+        url = 'https://example.invalid/sub'
+        for accepted_agent in ('mihomo', 'clash-verge/mihomo'):
+            with self.subTest(accepted_agent=accepted_agent):
+                def fetch_for_agent(url, *, proxy, timeout, headers):
+                    if headers['User-Agent'] != accepted_agent:
+                        raise common.HttpDownloadError(403)
+                    return SAMPLE
+
+                with mock.patch.object(self.manager, 'live', return_value=False), \
+                     mock.patch.object(self.manager, 'install_subscription') as install, \
+                     mock.patch('proxyctl.fetch', side_effect=fetch_for_agent) as fetch, \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.manager.update(url)
+
+                install.assert_called_once_with(url, SAMPLE)
+                agents = [call.kwargs['headers']['User-Agent'] for call in fetch.call_args_list]
+                self.assertEqual(agents, ['mihomo'] if accepted_agent == 'mihomo' else ['mihomo', accepted_agent])
+
+    def test_import_reads_one_link_from_markdown(self):
+        path = Path(self.temp.name) / 'sub.md'
+        url = 'https://example.invalid/sub?token=fixture'
+        path.write_text('\ufeff# Subscription\n\n[订阅](' + url + ')\n', encoding='utf-8')
+        self.assertEqual(proxyctl.subscription_from_file(path), url)
+        path.write_text(url + '\nhttps://other.invalid/sub\n', encoding='utf-8')
+        with self.assertRaises(common.SafeError):
+            proxyctl.subscription_from_file(path)
+
+    def test_codex_environment_is_updated_and_cleared(self):
+        path = self.manager.codex_env
+        common.atomic_write(path, 'UNRELATED=original\n')
+        common.atomic_write(self.manager.provider, SAMPLE)
+        self.assertEqual(self.manager.codex_proxy(), 'configured')
+        self.manager.state['port'] += 1
+        self.manager.codex_proxy()
+        text = path.read_text()
+        self.assertEqual(text.count(codex_proxy.BEGIN), 1)
+        self.assertIn(f'HTTPS_PROXY=http://127.0.0.1:{self.manager.state["port"]}', text)
+        self.manager.provider.unlink()
+        self.assertEqual(self.manager.codex_proxy(), 'off')
+        self.assertEqual(path.read_text(), 'UNRELATED=original\n')
+
+    def test_codex_existing_custom_proxy_stays_in_place(self):
+        custom = 'export HTTPS_PROXY=http://127.0.0.1:9443\n'
+        common.atomic_write(self.manager.codex_env, custom)
+        common.atomic_write(self.manager.provider, SAMPLE)
+        self.assertEqual(self.manager.codex_proxy(), 'custom')
+        self.assertEqual(self.manager.codex_env.read_text(), custom)
+
     def test_interrupted_transaction_recovers(self):
         before = self.manager.config.read_bytes()
         journal = {k: base64.b64encode(p.read_bytes()).decode() if p.exists() else None
@@ -349,6 +402,32 @@ class MirrorSelection(unittest.TestCase):
 
 
 class InstallHelpers(unittest.TestCase):
+    def test_cc_switch_checks_release_digest_before_publishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            blob = io.BytesIO()
+            payload = b'test binary'
+            with tarfile.open(fileobj=blob, mode='w:gz') as tar:
+                item = tarfile.TarInfo('cc-switch')
+                item.size = len(payload)
+                tar.addfile(item, io.BytesIO(payload))
+            packed = blob.getvalue()
+            name = 'cc-switch-cli-linux-x64-musl.tar.gz'
+            meta = json.dumps({'tag_name': 'v5.11.4', 'assets': [
+                {'name': name, 'digest': 'sha256:' + common.digest(packed)}]}).encode()
+            target = home / '.local/bin/cc-switch'
+            with mock.patch.object(setup, 'HOME', home), mock.patch.object(setup, 'CONFIG', home), \
+                 mock.patch.object(setup.platform, 'machine', return_value='x86_64'), \
+                 mock.patch.object(setup.shutil, 'which', return_value=None), \
+                 mock.patch.object(setup, 'version', return_value='cc-switch 5.11.4'), \
+                 mock.patch.object(setup, 'download', side_effect=[meta, packed + b'tampered', meta, packed]) as download:
+                with self.assertRaisesRegex(common.SafeError, 'checksum mismatch'):
+                    setup.install_cc_switch()
+                self.assertFalse(target.exists())
+                self.assertEqual(setup.install_cc_switch()['action'], 'installed')
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertTrue(download.call_args.args[0][0].endswith('/v5.11.4/' + name))
+
     def test_user_modified_shell_helper_is_preserved(self):
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch.object(setup, 'CONFIG', Path(temp)):
@@ -571,6 +650,59 @@ class RealMihomo(unittest.TestCase):
         with self.assertRaises(common.SafeError):
             manager.install_subscription('https://bad.invalid/sub', b'<html>not a subscription</html>')
         self.assertEqual(before, {k: p.read_bytes() for k, p in manager.transaction_files().items()})
+
+    def test_latency_reports_reachable_provider_node(self):
+        class ProbeHandler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                time.sleep(0.02)
+                self.send_response(204)
+                self.end_headers()
+
+            do_GET = do_HEAD
+
+            def log_message(self, *args):
+                pass
+
+        manager = proxyctl.Manager(Path(self.temp.name) / 'home')
+        manager.initialize(self.binary)
+        provider = json.dumps({'proxies': [{'name': '本地节点', 'type': 'direct'}]}, ensure_ascii=False)
+        manager.install_subscription('https://example.invalid/sub', provider.encode('utf-8'))
+        with ThreadingHTTPServer(('127.0.0.1', 0), ProbeHandler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/generate_204'
+                output = io.StringIO()
+                with mock.patch('proxyctl.TEST_URL', url), contextlib.redirect_stdout(output):
+                    manager.test()
+                self.assertRegex(output.getvalue(), r'\d+ ms  本地节点')
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_clear_removes_subscription_backups_and_reloads_live_core(self):
+        manager = proxyctl.Manager(Path(self.temp.name) / 'home')
+        manager.initialize(self.binary)
+        manager.install_subscription('https://old.invalid/sub', SAMPLE)
+        manager.install_subscription('https://new.invalid/sub', MIXED_NODES)
+        manager.codex_proxy()
+        foreign = manager.root / 'config.yaml'
+        common.atomic_write(foreign, '# user configuration\n')
+        proc = proxyctl.core_process([self.binary, '-d', str(manager.root), '-f', str(manager.config)])
+        try:
+            manager.wait_ready()
+            manager.clear_subscription()
+            manager.codex_proxy()
+            self.assertFalse(manager.provider.exists())
+            self.assertFalse(manager.subscription.exists())
+            self.assertFalse(list(manager.data.rglob('subscription*.bak.*')))
+            self.assertFalse(any(proxyctl.PROVIDER in (common.read_json(p).get('proxy-providers') or {})
+                                 for p in manager.root.glob('quick-server.yaml.bak.*')))
+            self.assertEqual(proxyctl.api(manager.state, '/proxies/' + proxyctl.GROUP)['now'], 'DIRECT')
+            self.assertEqual(manager.codex_env.read_text(), '')
+            self.assertEqual(foreign.read_text(), '# user configuration\n')
+        finally:
+            proxyctl.terminate(proc)
 
     def test_live_update_and_latency_test_preserve_manual_selection(self):
         manager = proxyctl.Manager(Path(self.temp.name) / 'home')

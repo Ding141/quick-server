@@ -17,6 +17,12 @@ class SafeError(RuntimeError):
     """Only fixed, non-sensitive messages may cross the CLI boundary."""
 
 
+class HttpDownloadError(SafeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__('HTTPS request returned HTTP ' + str(status))
+
+
 def private_dir(path):
     path = Path(path)
     if path.is_symlink():
@@ -121,6 +127,9 @@ def fetch(url, proxy=None, limit=32 * 1024 * 1024, timeout=20, headers=None):
                     raise SafeError("Download exceeds size limit")
                 if time.monotonic() - start > timeout * 3:
                     raise SafeError("Download exceeded time budget")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise HttpDownloadError(exc.code) from None
     except SafeError:
         raise
     except Exception:

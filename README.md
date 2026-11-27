@@ -1,130 +1,132 @@
 # Quick Server
 
-Quick Server 是一个 Codex 技能，用于通过 SSH 初始化 AutoDL 等 Linux 服务器的 AI 开发环境。它安装 Codex CLI、Claude Code 和用户级 Mihomo，配置 UTF-8 和 Bash/Zsh 命令，并按服务器的网络情况检查软件源。
+Quick Server 通过 SSH 配置 AutoDL 等 Linux 服务器的 AI 开发环境。它安装 Codex CLI、Claude Code、CC Switch CLI 和用户级 Mihomo，配置 UTF-8，并在每次部署时应用、验证常用软件源。已有可运行的工具会继续使用。
 
-## 安装到 Codex
+## 安装技能
 
-在 Codex 中发送以下请求。
+在 Codex 中发送下面的请求。
 
-```text
+~~~text
 用 $skill-installer 从 https://github.com/Ding141/quick-server 安装仓库根目录的 quick-server 技能。
-```
+~~~
 
-也可以手动把完整仓库放到 `~/.agents/skills/quick-server`。`SKILL.md` 应位于该目录的根部，旁边保留 `scripts/` 和 `references/`。安装后在下一轮对话中调用。 [Codex 技能目录说明](https://developers.openai.com/api/reference/cli#use-the-cli-from-a-coding-agent)
+手动安装时，把仓库放到 `~/.agents/skills/quick-server`，保留根目录的 `SKILL.md`、`scripts/` 和 `references/`。 [Codex 技能目录](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 
-## 配置一台服务器
+## 配置服务器
 
-先在本机配置好 OpenSSH 别名。将示例中的 `gpu-dev` 换成实际别名。
+在本机用已有 SSH 别名验证公钥登录。
 
-```bash
+~~~bash
 ssh -T -o BatchMode=yes gpu-dev true
-```
+~~~
 
-在 Codex 中发出配置请求。
+随后在 Codex 里发出配置请求。用你的真实 SSH 别名替换 `gpu-dev`。
 
-```text
-$quick-server 通过 SSH 连接 gpu-dev，安装并验证 Linux AI 开发环境。
-```
+~~~text
+$quick-server 通过 SSH 连接 gpu-dev，配置并验证 Linux AI 开发环境。
+~~~
 
-如果仓库已经在目标 Linux 上，也可以在仓库根目录手动运行。
+仓库已经在服务器上时，可在仓库根目录运行 `bash scripts/bootstrap.sh`。重跑会重新应用并检查软件源。退出码 `2` 表示有项目待处理，结果记录在服务器的 `~/.config/quick-server/report.json`。
 
-```bash
-bash scripts/bootstrap.sh
-```
+新开远端终端验证以下入口。
 
-安装结束后，新开一个远端 Bash 或 Zsh 确认 `codex --version`、`claude --version` 和 `proxy_status`。退出码 `2` 表示有项目待修复，详细结果在 `~/.config/quick-server/report.json`。Mihomo 可以在还没有订阅时启动，导入后再验证代理联网。
+~~~bash
+codex --version
+claude --version
+cc-switch --version
+proxy_status
+quick_server_mirrors check
+~~~
+
+CC Switch CLI 默认下载适合服务器架构的官方 Linux musl 发布包，核对 SHA-256 后安装到 `~/.local/bin/cc-switch`。运行 `cc-switch` 打开交互界面，账号与供应商设置可在里面管理。 [CC Switch CLI 中文文档](https://github.com/SaladDay/cc-switch-cli/blob/main/README_ZH.md)
 
 ## 导入订阅
 
-在服务器的交互终端运行。出现隐藏输入提示后，粘贴 HTTPS 订阅链接或 Clash 导入链接并回车。链接只在该提示中输入。
+在 **AutoDL 终端**运行 `bash ~/proxy_import.sh`，按隐藏输入提示粘贴 HTTPS 订阅链接或 Clash 导入链接。
 
-```bash
-bash ~/proxy_import.sh
-```
+SSH 或编辑器终端提示需要交互终端时，用下面的本机命令连接。
 
-若当前会话没有交互终端，从本机为这条 SSH 命令分配一个终端。
-
-```bash
+~~~bash
 ssh -tt gpu-dev 'bash ~/proxy_import.sh'
-```
+~~~
 
-已有权限为 `0600` 的输入文件时，可以使用 `bash ~/proxy_import.sh --stdin < /path/to/private-subscription.txt`。用完清理输入文件。导入后在要使用代理的远端终端验证。
+链接已保存在服务器时，可用下面任一入口。`--file` 支持单条链接、Markdown 链接或尖括号自动链接，`--stdin` 读取一行。
 
-```bash
+~~~bash
+bash ~/proxy_import.sh --file ~/sub.md
+bash ~/proxy_import.sh --stdin < ~/subscription.txt
+~~~
+
+用私有权限保存链接文件。导入优先使用 `mihomo` 客户端标识，旧标识仍可作为兼容回退。成功后，先核对状态和实际出口。
+
+~~~bash
 proxy_status
-proxy_on
 proxy_ip
-```
+~~~
 
-## 命令速查
+## 在新终端使用 Codex
 
-### 节点和订阅
+导入成功后，Quick Server 会同步 Codex 自己读取的 `~/.codex/.env`。使用自定义 `CODEX_HOME` 时，配置写入该目录的 `.env`。新启动的 Codex 进程可以直接使用服务器的 Mihomo。
 
-| 命令 | 用法 |
+~~~bash
+codex
+~~~
+
+如果共享后台早已启动，等正在运行的任务结束，再执行 `proxy_codex restart`。这会同步配置并通过 Codex 自带命令重启共享后台。`proxy_on` 控制的是当前 Shell，旧后台继续使用它启动时的环境。 [Codex CLI 文档](https://learn.chatgpt.com/docs/cli/reference)
+
+## 代理与诊断命令
+
+| 命令 | 用途 |
 | --- | --- |
-| `proxy_help` | 在终端显示命令速查。 |
-| `proxy_status` | 查看服务、实际监听端口、当前终端开关、订阅信息和当前节点。 |
-| `proxy_sub` | 查看订阅来源、指纹、更新时间和核心当前可见的套餐提示。 |
-| `proxy_update` | 立即刷新现有订阅。校验失败时沿用旧订阅。 |
-| `proxy_nodes` | 按订阅顺序列出可选节点和编号。 |
-| `proxy_select` | 打开编号菜单，输入 `0` 切回自动选择，直接回车取消。 |
-| `proxy_select 3` | 按当前 `proxy_nodes` 列表的编号切换节点。订阅刷新后编号可能变化。 |
-| `proxy_select '香港01'` | 按节点原名切换。节点名带空格时用引号包住。 |
-| `proxy_auto` | 让 Mihomo 按节点健康检查结果自动选择。 |
-| `proxy_current` | 查看实际选中的节点及手动或自动模式。 |
-| `proxy_test` | 在隔离的 Mihomo 核心中测试可选节点，按延迟排序，不改变当前选中的节点。 |
-| `proxy_ip` | 显式通过 Mihomo 访问出口查询服务，验证实际代理出口。 |
+| `proxy_help` | 查看远端命令速查。 |
+| `proxy_status` | 查看服务、实际端口、当前终端、订阅与节点。 |
+| `proxy_sub` | 查看脱敏的订阅来源、更新时间和套餐提示。 |
+| `proxy_update` | 重新下载现有订阅。下载或校验失败时保留有效配置。 |
+| `proxy_clear --yes` | 清理受管订阅、节点文件、备份和更新记录，并重置代理组。 |
+| `proxy_nodes` | 按订阅顺序显示节点编号和原名。 |
+| `proxy_select` | 打开菜单，输入编号切换，`0` 恢复自动选择，回车取消。 |
+| `proxy_select '日本01'` 或 `proxy_select 3` | 按节点原名或当前列表编号选择。 |
+| `proxy_auto` | 按节点健康检查结果自动选择。 |
+| `proxy_current` | 查看自动或手动模式下的实际节点。 |
+| `proxy_test` | 在隔离的 Mihomo 实例测速，按延迟排序。 |
+| `proxy_ip` | 通过当前代理路径请求出口地址。 |
+| `proxy_on` / `proxy_off` | 打开或关闭当前终端的代理环境变量。 |
+| `proxy_on --relay 17890` | 当前终端使用已建立的 SSH 反向转发。 |
+| `proxy_start` / `proxy_stop` / `proxy_restart` | 管理服务器上的 Mihomo 后台。 |
+| `proxy_codex` 或 `proxy_codex apply` | 同步 Codex 专用代理配置。 |
+| `proxy_codex restart` | 同步配置并重启 Codex 共享后台，适用于后台空闲时。 |
 
-带有「剩余流量」「下次重置」「套餐到期」等已识别标签的条目显示在订阅状态里。可选列表、手动选择、自动组和手动测速使用经筛选后的节点。节点名按原始文字显示。
+节点列表直接显示中文和原名。识别到的「剩余流量」「重置时间」「套餐到期」条目归入订阅状态。新终端的普通 Shell 默认直连，通过 `proxy_on` 为当前终端的其他工具启用代理。
 
-`proxy_current` 显示选择结果。要确认该节点从服务器能联网，请运行 `proxy_test` 或 `proxy_ip`。
+## 软件源
 
-### 终端和服务
+每次用技能配置或维护服务器，都会在目标机应用并验证 **pip、uv、Conda、npm、APT、Hugging Face**。已可用的现有源和自定义配置优先保留，必要时从已验证的替代源中选择。Hugging Face 公开镜像用于单次匿名下载。
 
-| 命令 | 用法 |
+| 命令 | 用途 |
 | --- | --- |
-| `proxy_on` | 为当前终端设置代理环境变量。 |
-| `proxy_on --relay 17890` | 当前终端改用已建立的 SSH 反向转发。 |
-| `proxy_off` | 清除当前终端的代理环境变量，保留 `NO_PROXY`。 |
-| `proxy_start` | 启动用户级服务并等待本机 API 就绪。 |
-| `proxy_stop` | 停止用户级服务。 |
-| `proxy_restart` | 重启用户级服务。 |
+| `quick_server_mirrors check` | 探测并报告现有软件源。 |
+| `quick_server_mirrors apply` | 应用并验证镜像配置。 |
+| `quick_server_mirrors official` | 撤销 quick-server 创建且未被用户修改的镜像配置。 |
+| `quick_server_hf_download openai-community/gpt2 config.json` | 用当前环境的 `hf` 下载公开文件。 |
 
-新终端默认直连。服务运行后，在想走代理的终端执行 `proxy_on`，程序也需要支持代理环境变量。AutoDL 容器重启后可运行 `proxy_start`。
+## 脚本如何配合
 
-### 软件源
-
-| 命令 | 用法 |
+| 入口 | 职责 |
 | --- | --- |
-| `quick_server_mirrors` 或 `quick_server_mirrors check` | 探测端点并更新检查结果。 |
-| `quick_server_mirrors apply` | 按实测结果应用镜像策略，保留已有自定义配置。 |
-| `quick_server_mirrors official` | 撤销 Quick Server 创建且未被修改的镜像配置。 |
-| `quick_server_hf_download openai-community/gpt2 config.json` | 从已验证的 Hugging Face 公开端点匿名下载，使用当前环境里的 `hf`。 |
+| `scripts/bootstrap.sh` / `scripts/setup.py` | 选择目标机 Python，安装缺少的工具，生成 Shell 入口和部署报告。 |
+| `scripts/proxy.sh` | 提供用户直接输入的终端命令。 |
+| `scripts/proxyctl.py` | 管理 Mihomo、导入与清理订阅、选择节点、测速和验证出口。 |
+| `scripts/codex_proxy.py` | 管理 Codex 专用代理配置块，保留其他设置。 |
+| `scripts/mirrors.py` | 探测并应用软件源。 |
 
-每次配置服务器都会应用并检查 pip、uv、Conda、npm、APT 和 Hugging Face 软件源。pip 和 uv 会用真实包索引探测 PyPI、清华、中科大等已知公共源。Conda 检查现有频道在目标平台和 `noarch` 上的索引。Hugging Face 的公开下载入口使用单次匿名调用，官方登录和私有仓库仍走原有端点。
+Mihomo 用文件型 provider 读取订阅节点。导入时先在隔离核心校验，再提交配置并重载。运行时采用 quick-server 管理的规则和 DNS 设置。回环、内网和已验证的镜像走直连，其余流量进入代理组。Mihomo 与管理 API 监听 `127.0.0.1`，首选端口分别为 `7890` 和 `9090`。实际端口以 `proxy_status` 为准。
 
-## 安装与运行原理
-
-1. **SSH 部署**。Codex 复用目标别名和主机密钥校验，在远端创建私有临时目录并上传脚本。`bootstrap.sh` 优先复用兼容的 Python 3，包括非登录 SSH 环境可能找不到的 Miniconda，再按需补齐系统基础工具。
-2. **固定入口**。`scripts/setup.py` 配置用户级 Bash/Zsh 入口和工具路径。`scripts/proxy.sh` 提供终端函数，`scripts/proxyctl.py` 管理节点、订阅、配置事务和后台服务。更新时重新运行技能或 `bootstrap.sh`，这些入口会按仓库版本更新。
-3. **官方发布物**。Codex、Claude Code 和 Mihomo 使用各自的官方分发渠道。Claude Code 回退可以校验 Anthropic 签名清单及匹配平台的原生二进制，也支持[从可联网的本机准备发布文件](references/upstream.md#claude-code-签名清单回退)。
-4. **用户级代理**。Mihomo 将订阅加载为文件型 provider。脚本先用隔离核心检查订阅，再提交配置并重载。管理 API 和代理都只监听 `127.0.0.1`，端口优先选择 `9090` 和 `7890`，占用时另选。容器环境通常由 supervisor 管理，可用的 systemd 用户会话则使用用户服务。
-5. **网络探测**。安装器测量官方源和受支持镜像的可达性。现有自定义配置优先保留，配置记录和检查结果写入用户目录。
-
-| 远端位置 | 内容 |
-| --- | --- |
-| `~/.local/bin/` | Codex、Claude Code 和受管 Mihomo 二进制。 |
-| `~/.local/share/quick-server/scripts/` | 固定的 Python 运行时脚本和 Shell 函数源码。 |
-| `~/.config/quick-server/` | Shell 环境、安装报告、镜像结果和受管文件记录。 |
-| `~/.config/mihomo/quick-server.yaml` | 受管 Mihomo 主配置。 |
-| `~/.config/mihomo/quick-server/` | 私有订阅、provider、配置恢复和服务状态。 |
+可用 systemd 用户服务时由它管理 Mihomo，否则由独立 supervisor 管理。AutoDL 实例重启后运行 `proxy_start`。订阅和运行状态在 `~/.config/mihomo/quick-server/`，Shell 入口、报告及镜像记录在 `~/.config/quick-server/`。
 
 ## 常见问题
 
-- **SSH 公钥被拒绝**。核对本机别名实际使用的公钥，再查远端账号的授权文件和权限。AutoDL 可在控制台的「容器实例 → 设置密钥登录」粘贴完整 `.pub` 内容。私钥留在本机。 [SSH 认证排查](references/operations.md#ssh-认证排查) · [AutoDL 官方文档](https://api.autodl.com/docs/ssh/)
-- **VS Code 正在下载服务器**。在「输出 → Remote - SSH」确认当前下载的是启动器还是完整服务端，以及实际下载位置。启用 Exec Server 时可能先从本机传启动器，再由远端下载完整包。已安装的同版本包通常可在 `~/.vscode-server` 复用。 [Microsoft Remote-SSH 文档](https://code.visualstudio.com/docs/remote/ssh)
-- **SSH 已连接，但 VS Code 一直正在打开远程**。若日志在 `Installing extensions...` 停住，检查 `remote.SSH.defaultExtensions` 中的自动安装清单和远端已安装项。确认设置影响范围后，可暂停该清单并用新连接验证。 [Remote-SSH 排查](references/operations.md#vs-code-remote-ssh-排查)
-- **Claude Code 下载失败**。执行阶段仍会继续验证其他工具，可用签名发布文件续装。 [Claude Code 回退](references/upstream.md#claude-code-签名清单回退)
-- **Mihomo 在运行，但 `proxy_ip` 失败**。先检查订阅节点能否从服务器建立 TCP 连接。若仅本机 Clash 可用，可以将本机 HTTP 代理转发到远端回环地址。 [代理出口排查](references/operations.md#代理出口排查)
-
-代码验证见 [运行与维护](references/operations.md#验证与限制)。
+- **导入时 HTTP 403。** 如果报错来自订阅下载，先查看返回的 HTTP 状态和是否换用兼容标识。`proxy_update` 成功表示订阅站可达，再用 `proxy_ip` 单独检验节点。
+- **订阅已载入，节点仍全部超时。** 优先确认目标服务器到节点入口的 TCP 连接。同一订阅可能让多个出口共用同一个入口域名，只靠地区名字换节点无法检验另一条入口路径。详见 [代理出口排查](references/operations.md#代理出口排查)。
+- **Codex 返回 403。** 检查实际使用的登录请求、代理出口和共享后台的启动环境。详见 [Codex 后台排查](references/operations.md#codex-后台排查)。
+- **VS Code 一直下载服务器或打开远程。** 用 Remote-SSH 输出区分下载、上传和扩展安装，按实际阶段处理。详见 [VS Code 排查](references/operations.md#vs-code-remote-ssh-排查)。
+- **依赖或 CLI 下载失败。** 参考 [发布渠道与回退](references/upstream.md)，按失败项复跑。维护者可按 [验证步骤](references/operations.md#验证) 运行测试。

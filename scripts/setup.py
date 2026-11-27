@@ -32,6 +32,7 @@ CLAUDE_RELEASES = 'https://downloads.claude.ai/claude-code-releases'
 CLAUDE_SIGNING_KEY = 'https://downloads.claude.ai/keys/claude-code.asc'
 CLAUDE_FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
 CLAUDE_ASSET_LIMIT = 512 * 1024 * 1024
+CC_SWITCH_REPO = 'SaladDay/cc-switch-cli'
 
 
 def run(args, timeout=30, env=None):
@@ -68,7 +69,7 @@ def detect():
         raise SafeError('Run this helper on the target Linux server')
     tools = {}
     for name in ('curl', 'wget', 'git', 'jq', 'unzip', 'python3', 'python', 'conda', 'uv', 'npm',
-                 'node', 'nvidia-smi', 'nvcc', 'codex', 'claude', 'mihomo', 'bash', 'zsh'):
+                 'node', 'nvidia-smi', 'nvcc', 'codex', 'claude', 'cc-switch', 'mihomo', 'bash', 'zsh'):
         tools[name] = shutil.which(name)
     container = Path('/.dockerenv').exists() or Path('/run/.containerenv').exists()
     if Path('/proc/1/cgroup').exists():
@@ -243,6 +244,53 @@ def install_cli(name, release_dir=None):
         if name != 'claude':
             raise
         return install_claude_release()
+
+
+def install_cc_switch():
+    existing = shutil.which('cc-switch')
+    current = version(existing) if existing else None
+    if current:
+        return {'path': existing, 'version': current, 'action': 'preserved'}
+    target = HOME / '.local/bin/cc-switch'
+    if target.exists() or target.is_symlink():
+        raise SafeError('Existing cc-switch binary could not be verified')
+    arch = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine().lower())
+    if not arch:
+        raise SafeError('CC Switch CLI publishes Linux musl binaries for x64 and arm64')
+    name = f'cc-switch-cli-linux-{arch}-musl.tar.gz'
+    release = json.loads(download([f'https://api.github.com/repos/{CC_SWITCH_REPO}/releases/latest'],
+                                  limit=4 * 1024 * 1024))
+    tag = release.get('tag_name', '')
+    if release.get('prerelease') or release.get('draft') or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        raise SafeError('Could not identify a stable CC Switch CLI release')
+    assets = {asset['name']: asset for asset in release['assets']}
+    if name not in assets:
+        raise SafeError('Official CC Switch CLI package missing for this CPU')
+    prefix = f'https://github.com/{CC_SWITCH_REPO}/releases/download/{tag}/'
+    expected = (assets[name].get('digest') or '').lower()
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', expected):
+        checksums = download([prefix + 'checksums.txt'], limit=256 * 1024).decode()
+        match = re.search(r'^([a-fA-F0-9]{64})\s+\*?' + re.escape(name) + r'\s*$', checksums, re.M)
+        if not match:
+            raise SafeError('Official CC Switch CLI checksum missing')
+        expected = 'sha256:' + match[1].lower()
+    raw = download([prefix + name], limit=32 * 1024 * 1024)
+    if 'sha256:' + digest(raw) != expected:
+        raise SafeError('CC Switch CLI release checksum mismatch')
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+        binaries = [item for item in archive.getmembers() if Path(item.name).name == 'cc-switch' and item.isfile()]
+        if len(binaries) != 1 or not 0 < binaries[0].size <= 128 * 1024 * 1024:
+            raise SafeError('Unexpected binary in official CC Switch CLI package')
+        with archive.extractfile(binaries[0]) as source:
+            binary = source.read()
+    with tempfile.TemporaryDirectory(prefix='cc-switch-', dir=str(CONFIG)) as temp:
+        candidate = Path(temp) / target.name
+        atomic_write(candidate, binary, mode=0o755)
+        installed_version = version(str(candidate))
+        if not installed_version or tag[1:] not in installed_version.split():
+            raise SafeError('CC Switch CLI release failed the version check')
+        atomic_write(target, binary, mode=0o755)
+    return {'path': str(target), 'version': installed_version, 'action': 'installed'}
 
 
 def install_cli_script(name):
@@ -544,6 +592,8 @@ def configure_mirrors():
         with file_lock(proxy.data / 'operation.lock'):
             proxy.recover()
             proxy.set_direct_hosts(hosts)
+            if proxy.provider.exists():
+                proxy.sync_codex_proxy()
     remaining = [name for name, value in manager.results.items() if value.get('ok') is False
                  and not (name == 'huggingface' and manager.results['huggingface_public']['ok'])]
     if remaining:
@@ -557,7 +607,8 @@ def verify():
 test "$(locale charmap 2>/dev/null | tr '[:lower:]' '[:upper:]' | tr -d '-')" = UTF8 || exit 11
 command -v codex >/dev/null && codex --version >/dev/null 2>&1 || exit 12
 command -v claude >/dev/null && claude --version >/dev/null 2>&1 || exit 13
-for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors quick_server_hf_download; do
+command -v cc-switch >/dev/null && cc-switch --version >/dev/null 2>&1 || exit 16
+for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_clear proxy_codex proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors quick_server_hf_download; do
     command -v "$c" >/dev/null || exit 14
 done
 test -z "${http_proxy-}${https_proxy-}${HTTP_PROXY-}${HTTPS_PROXY-}${all_proxy-}${ALL_PROXY-}" || exit 15
@@ -578,7 +629,7 @@ test -z "${http_proxy-}${https_proxy-}${HTTP_PROXY-}${HTTPS_PROXY-}${all_proxy-}
         failures.append('missing base tools: ' + ', '.join(missing))
     if failures:
         raise SafeError('; '.join(failures))
-    return 'UTF-8, PATH, CLI versions, all proxy functions and default-off checked in new shells'
+    return 'UTF-8, PATH, CLI versions, proxy functions and shell proxy checked in new shells'
 
 
 def main():
@@ -600,10 +651,11 @@ def main():
         step('mirrors', configure_mirrors)
         step('codex', lambda: install_cli('codex'))
         step('claude', lambda: install_cli('claude', args.claude_release_dir))
+        step('cc-switch', install_cc_switch)
         step('verification', verify)
     print('Private report: ' + str(CONFIG / 'report.json'))
     print('Import subscription: ~/proxy_import.sh')
-    print('New shell proxy is OFF. Use proxy_on when needed; inspect with proxy_status.')
+    print('New shell proxy is OFF. An imported subscription also configures the Codex startup environment.')
     return 0 if all(value['ok'] for value in REPORT.values()) else 2
 
 

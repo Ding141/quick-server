@@ -5,7 +5,7 @@ export http_proxy=http://inherited.invalid:1 HTTPS_PROXY=http://inherited.invali
 # shellcheck source=../scripts/proxy.sh
 source "$source_file"
 test -z "${http_proxy-}${HTTPS_PROXY-}"
-for name in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_hf_download; do
+for name in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_clear proxy_codex proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors quick_server_hf_download; do
     declare -F "$name" >/dev/null
 done
 _qs_python() {

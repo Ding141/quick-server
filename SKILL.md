@@ -1,27 +1,15 @@
 ---
 name: quick-server
-description: 通过 SSH 实际初始化用户指定的 Linux 服务器（包括 AutoDL、GPU 云和普通服务器）的 AI 开发环境，安装 Codex CLI、Claude Code 和用户级 Mihomo，配置安全的订阅管理、代理命令、UTF-8 与按网络情况选择的镜像。适用于“SSH 连接某服务器并按 quick-server 配置环境”等执行请求。
+description: 通过 SSH 配置和维护用户指定的 AutoDL 或 Linux AI 开发服务器。安装 Codex、Claude Code、CC Switch CLI 和 Mihomo，处理订阅与 Codex 代理，应用并验证常用软件源。
 ---
 
 # Quick Server
 
-实际连接目标并执行、检查和修复，不只输出教程。服务器地址、SSH 用户、端口和密钥取自本次用户指示或已有 SSH 配置，不在 Skill 中保存。用户请求初始化即授权范围内的常规安装与配置，不重复索要确认。
+通过已授权的 SSH 会话完成实际部署或维护，并核对指定服务器上的结果。
 
-## 执行
+1. **连接。** 用用户给出的 SSH 别名或连接参数，以 `ssh -T -o BatchMode=yes <别名> true` 核对公钥登录和目标。需要输密码、修复公钥、排查 VS Code 时，读 [运行与排查](references/operations.md)。账号认证的修改需由用户授权。
+2. **部署。** 上传 `scripts/` 到远端用户的私有临时目录，运行 `bash <临时目录>/scripts/bootstrap.sh`。脚本复用兼容的 Python 和已安装工具，依次配置 Shell、Mihomo、软件源及 CLI。每次部署都应用并验证 pip、uv、Conda、npm、APT 和 Hugging Face。退出码 `2` 时读 `~/.config/quick-server/report.json`，重试失败项。官方下载安装失败时查 [发布渠道与回退](references/upstream.md)。
+3. **订阅与代理。** 在已部署服务器上使用 [README 的命令](README.md#代理与诊断命令)。用户提供私有文件时运行 `bash ~/proxy_import.sh --file <文件>`。需要粘贴时给已认证 SSH 分配 TTY。订阅 URL、下载内容、令牌和原始核心日志留在私有环境。只有用户明确要求清空时才运行 `proxy_clear --yes`。
+4. **验收。** 仅维护现有环境时也运行 `quick_server_mirrors apply`。从新 SSH Shell 检查本次配置或修复的入口。Mihomo 就绪以 `proxy_status` 为准，代理联网用 `proxy_ip` 或目标站点加以确认。已启用代理但 Codex 登录或请求仍返回 403 时，按 [Codex 后台排查](references/operations.md#codex-后台排查) 检查真实进程与请求。按请求范围报告实际可用项；订阅缺失时标明代理出口待验证。只清理本次创建的临时目录。
 
-1. 确定 SSH 目标。复用用户指定的 SSH 别名、ssh-agent 和密钥，用批处理模式验证登录，保留主机密钥校验。遇到公钥被拒、仅支持密码或 Windows 会话复用失败时，按 [SSH 认证排查](references/operations.md#ssh-认证排查) 继续。密码、私钥和订阅通过交互终端或私有文件处理。
-2. 连接后执行只读检测：`uname -srm`、`id`、`printf '%s\n' "$SHELL"`、`cat /etc/os-release`、`locale charmap`，以及 `command -v bash python3 curl wget git jq unzip codex claude mihomo conda uv npm nvidia-smi`。不要运行完整 `env` 或打印软件配置文件，它们可能含密钥。检查磁盘空间、容器和 systemd 可用性。必要时读取 [运行细节](references/operations.md)。
-3. 将本 Skill 的 `scripts/` 上传到目标用户的私有临时目录。使用 SSH 创建 `umask 077; mktemp -d "$HOME/.quick-server.XXXXXXXX"`，记录返回路径，经 SCP、SFTP 或已认证的 SSH 会话上传并运行 `bash '<远端临时目录>/scripts/bootstrap.sh'`。分别引用本机与远端路径，关闭 xtrace。
-4. `bootstrap.sh` 优先复用兼容的 Python 3，包括非登录 SSH 的 PATH 中可能找不到的 Miniconda，再按需安装缺少的工具。每次配置或重跑都应用并验证 pip、uv、Conda、npm、APT 和 Hugging Face 的软件源，即使 CLI 已安装或代理出口不可用。只处理镜像时，在已部署的服务器运行 `quick_server_mirrors apply`，再从新 Shell 检查实际生效的地址。退出码 `2` 时逐项修复报告中的失败。保留现有运行时和项目依赖。
-5. 没有订阅也完成其余配置。交互导入使用 `bash ~/proxy_import.sh`，由用户在隐藏提示中粘贴 HTTPS 订阅链接。远端会话没有控制终端时，用 `ssh -tt <别名> 'bash ~/proxy_import.sh'`。已有私有输入文件时用 `bash ~/proxy_import.sh --stdin < 私有文件`。Mihomo 通过文件型 provider 更新订阅，并在核心校验通过后提交变更。
-6. 官方入口失败时，先测试可用直连或用户已有代理。Claude Code 的 CDN 元数据在远端不可达时，可在本机准备签名清单，经 SSH 传输并用 `--claude-release-dir` 续装。需要核对签名、适配架构或使用其他官方渠道时，读 [上游资料](references/upstream.md)。已接通 SSH 但 VS Code 仍卡顿时，按 [Remote-SSH 排查](references/operations.md#vs-code-remote-ssh-排查) 确认下载或扩展安装阶段。
-7. 在新的 SSH 登录 Shell 和交互 Shell 验证 UTF-8、CLI 版本、代理函数、`proxy_status` 和 `quick_server_mirrors check`。若默认 Shell 是 Zsh，同时验证 Zsh。Fish 等 Shell 使用与其语法兼容的入口，或报告已验证的 Shell。已导入订阅时用 `proxy_ip` 验证实际出口，失败按 [代理出口排查](references/operations.md#代理出口排查) 区分本机服务、节点 TCP 与 TLS 问题。
-8. 只清理本次创建的本机下载和远端临时目录。汇报完成项、失败项、服务后端与启动持久性、实际端口、文件位置和常用命令。无订阅时标明代理联网测试待完成，并报告实际做过的远端验证。
-
-## 持久性与边界
-
-- 默认用户级安装。仅在缺少系统基础依赖时使用现有 root 或非交互 sudo。基础配置的授权范围是目标用户的开发环境。变更 SSH 或账号认证需要用户另行授权。
-- 受控主配置为 `~/.config/mihomo/quick-server.yaml`，不覆盖用户已有 `config.yaml`。随机 API 密钥、订阅及节点缓存仅用户可读。不会输出原始核心错误、订阅正文或配置；定位问题只能在私有环境查看并脱敏。
-- 新 Shell 默认代理关闭。`proxy_on`/`proxy_off` 仅改变当前 Shell，服务启动不等于开启终端代理。`NO_PROXY` 保留用户条目并添加本地、内网及所选镜像域名；Mihomo 同时用 DIRECT 规则保证不支持 CIDR 的客户端也可直连内网。
-- 软件源优先使用现有可达配置。已知公共默认源失败时，配置经过实际索引验证的替代源。保留显式私有配置、项目级覆盖和 Conda 频道顺序。Hugging Face 公开镜像走单次匿名下载入口。报告逐项列出新 Shell 中的地址或频道、可达性及待处理项。回滚使用 `quick_server_mirrors official`。
-- 无 systemd 的容器使用独立会话的 Python supervisor，提供崩溃重启、PID 身份校验和周期更新。容器销毁或重启后不能承诺自动存活；向用户报告 `proxy_start`，需要随容器启动时将它加入用户已有启动机制。systemd 用户服务未开启 linger 时也不能承诺退出最后会话后常驻，不自行启用 linger。
+代理普通开关按终端生效。导入成功时，运行时另外为 Codex 写入它自己读取的代理配置。共享后台重启会影响现有会话，先确认后台空闲，再使用 `proxy_codex restart`。Mihomo 和管理 API 绑定回环地址；AutoDL 容器重启后通过 `proxy_start` 恢复服务。

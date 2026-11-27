@@ -22,7 +22,8 @@ import time
 import urllib.parse
 import urllib.request
 
-from common import (SafeError, atomic_write, backup, digest, fetch, file_lock,
+from codex_proxy import PROXY_KEYS, configure as configure_codex_environment
+from common import (HttpDownloadError, SafeError, atomic_write, backup, digest, fetch, file_lock,
                     free_ports, private_dir, read_json, safe_name, save_json)
 
 GROUP = 'QS-PROXY'
@@ -41,7 +42,7 @@ PRIVATE_NETS = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
 MIRROR_HOSTS = ['mirrors.tuna.tsinghua.edu.cn', 'pypi.tuna.tsinghua.edu.cn',
                 'mirrors.ustc.edu.cn', 'registry.npmmirror.com']
 PROXY_HELP = '''Quick Server 代理命令
-导入     bash ~/proxy_import.sh
+导入     bash ~/proxy_import.sh [--file 私有文件 | --stdin]
 状态     proxy_status  proxy_sub  proxy_current
 选节点   proxy_nodes  proxy_select [编号或节点名]  proxy_auto
 验证     proxy_test  proxy_ip
@@ -49,6 +50,8 @@ PROXY_HELP = '''Quick Server 代理命令
 临时转发 proxy_on --relay <SSH 转发端口>
 后台服务 proxy_start  proxy_stop  proxy_restart
 更新订阅 proxy_update
+清理订阅 proxy_clear --yes
+Codex    proxy_codex [apply|restart]
 软件源   quick_server_mirrors [check|apply|official]
 公开模型 quick_server_hf_download <repo_id> [files]
 
@@ -99,15 +102,42 @@ def choose_node(value, nodes):
 
 
 def clean_subscription(value):
-    value = value.strip()
-    parts = urllib.parse.urlsplit(value)
-    if parts.scheme in ('clash', 'clash-verge', 'clash-verge-rev'):
-        value = urllib.parse.parse_qs(parts.query).get('url', [''])[0]
+    value = value.lstrip('\ufeff').strip()
+    try:
         parts = urllib.parse.urlsplit(value)
-    if (parts.scheme != 'https' or not parts.hostname or parts.username or parts.password
-            or any(ord(c) < 33 for c in value)):
-        raise SafeError('请输入 HTTPS 订阅链接或 Clash 导入链接。')
-    return value
+        if parts.scheme in ('clash', 'clash-verge', 'clash-verge-rev'):
+            value = urllib.parse.parse_qs(parts.query).get('url', [''])[0]
+            parts = urllib.parse.urlsplit(value)
+        if (parts.scheme == 'https' and parts.hostname and not parts.username and not parts.password
+                and not any(ord(c) < 33 for c in value)):
+            return value
+    except ValueError:
+        pass
+    raise SafeError('请输入 HTTPS 订阅链接或 Clash 导入链接。')
+
+
+def subscription_from_file(path):
+    if not path.is_file():
+        raise SafeError('订阅输入需要一个普通文件。')
+    try:
+        with path.open(encoding='utf-8-sig') as stream:
+            document = stream.read(16385)
+    except (OSError, UnicodeError):
+        raise SafeError('无法读取订阅文件，请使用 UTF-8。') from None
+    if len(document) > 16384:
+        raise SafeError('订阅文件过长，请保留单条链接。')
+    urls = set()
+    for line in document.splitlines():
+        line = line.strip()
+        link = re.fullmatch(r'\[[^\]]+\]\((\S+)\)', line)
+        candidate = (link[1] if link else line).strip('<>\x60')
+        try:
+            urls.add(clean_subscription(candidate))
+        except SafeError:
+            pass
+    if len(urls) != 1:
+        raise SafeError('订阅文件需包含一条可识别的 HTTPS 或 Clash 导入链接。')
+    return urls.pop()
 
 
 def config_for(state, provider=None, health=True):
@@ -241,6 +271,8 @@ def process_identity(pid):
 class Manager:
     def __init__(self, home=None):
         self.home = Path(home) if home else Path.home()
+        self.codex_env = (Path(os.environ.get('CODEX_HOME') or self.home / '.codex').expanduser()
+                          if home is None else self.home / '.codex') / '.env'
         self.root = self.home / '.config/mihomo'
         self.data = private_dir(self.root / 'quick-server')
         self.config = self.root / 'quick-server.yaml'
@@ -258,9 +290,9 @@ class Manager:
         if not self.config.exists() or digest(self.config.read_bytes()) != self.state.get('config_sha256'):
             raise SafeError('Managed main config was changed; preserve it and review before rerunning')
 
-    def write_config(self):
+    def write_config(self, keep_backup=True):
         value = config_for(self.state, self.provider if self.provider.exists() else None)
-        save_json(self.config, value, keep_backup=True)
+        save_json(self.config, value, keep_backup=keep_backup)
         self.state['config_sha256'] = digest(self.config.read_bytes())
         save_json(self.state_path, self.state)
 
@@ -473,18 +505,71 @@ class Manager:
         routes = [None]
         if self.live() and self.provider.exists():
             routes.append('http://127.0.0.1:' + str(self.state['port']))
+        rejected = set()
+        invalid_provider = False
         for route in routes:
-            try:
-                raw = fetch(url, proxy=route, timeout=20, headers={'User-Agent': 'clash-verge/mihomo'})
-                self.install_subscription(url, raw)
+            for agent in ('mihomo', 'clash-verge/mihomo'):
+                try:
+                    raw = fetch(url, proxy=route, timeout=20, headers={'User-Agent': agent})
+                except HttpDownloadError as exc:
+                    rejected.add(exc.status)
+                    continue
+                except SafeError:
+                    break
+                try:
+                    self.install_subscription(url, raw)
+                except SafeError:
+                    invalid_provider = True
+                    continue
                 save_json(self.data / 'update-result.json', {'ok': True, 'time': int(time.time())})
                 print('订阅已通过校验并更新。运行 proxy_nodes 查看节点。')
                 return
-            except SafeError:
-                continue
-        save_json(self.data / 'update-result.json', {'ok': False, 'time': int(time.time()),
-                                                    'reason': 'download-or-validation'})
-        raise SafeError('订阅下载或校验失败，已保留原订阅。请检查链接和网络后重试。')
+        reason = ('已下载订阅，但 Mihomo 校验或应用失败' if invalid_provider
+                  else '订阅站返回 HTTP ' + '/'.join(str(code) for code in sorted(rejected)) if rejected
+                  else '订阅下载失败，请检查服务器到订阅站的连接和证书')
+        save_json(self.data / 'update-result.json', {'ok': False, 'time': int(time.time()), 'reason': reason})
+        state = '已保留现有订阅' if self.provider.exists() else '当前尚无订阅'
+        raise SafeError(f'{reason}。{state}。')
+
+    def codex_proxy(self):
+        port = self.state['port'] if self.provider.exists() else None
+        return configure_codex_environment(self.codex_env, port, self.bypass_value())
+
+    def sync_codex_proxy(self):
+        try:
+            if self.codex_proxy() == 'custom':
+                print('Codex 已有自定义代理，配置保持原样。')
+        except (SafeError, OSError, UnicodeError):
+            print('Codex 代理配置未同步。运行 proxy_codex 查看原因。', file=sys.stderr)
+
+    def clear_subscription(self):
+        self.assert_owned()
+        snapshots = []
+        for path in (self.subscription, self.provider, self.config):
+            prefix = path.name + '.bak.'
+            for copy in path.parent.glob(prefix + '*'):
+                if copy.is_symlink() or not copy.is_file() or not copy.name[len(prefix):].isdecimal():
+                    continue
+                if path != self.config or PROVIDER in (read_json(copy).get('proxy-providers') or {}):
+                    snapshots.append(copy)
+        for path in (self.subscription, self.provider):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise SafeError('订阅文件路径不是普通文件。')
+        was_live = self.live()
+        self.begin_transaction()
+        try:
+            self.subscription.unlink(missing_ok=True)
+            self.provider.unlink(missing_ok=True)
+            self.write_config(keep_backup=False)
+            if was_live:
+                self.reload()
+                api(self.state, '/proxies/' + GROUP, 'PUT', {'name': 'DIRECT'})
+        except Exception:
+            self.recover()
+            raise SafeError('清理订阅失败，已恢复原有配置。') from None
+        self.journal.unlink()
+        for path in [*snapshots, self.data / 'update-result.json']:
+            path.unlink(missing_ok=True)
 
     def provider_names(self):
         if not self.provider.exists():
@@ -558,9 +643,11 @@ class Manager:
             print(f'正在测试 {len(nodes)} 个节点，结果按延迟排序。', flush=True)
             def measure(node):
                 name = node['name']
+                encoded_name = urllib.parse.quote(name, safe='')
                 query = urllib.parse.urlencode({'url': TEST_URL, 'timeout': 5000})
+                path = f'/providers/proxies/{PROVIDER}/{encoded_name}/healthcheck?{query}'
                 try:
-                    value = api(state, '/proxies/' + urllib.parse.quote(name, safe='') + '/delay?' + query, timeout=7)
+                    value = api(state, path, timeout=7)
                     delay = value.get('delay')
                     return name, delay if isinstance(delay, (int, float)) and delay > 0 else None
                 except SafeError:
@@ -572,13 +659,16 @@ class Manager:
             latency = f'{delay:>6.0f} ms' if delay is not None else '超时或不可用'
             print(latency + '  ' + safe_name(node_name(name)))
 
-    def bypass(self):
+    def bypass_value(self):
         values = [os.environ.get('NO_PROXY', ''), os.environ.get('no_proxy', ''),
                   'localhost,127.0.0.1,::1,.localhost,.local,.lan'] + PRIVATE_NETS
         hosts = set(MIRROR_HOSTS + self.state.get('direct_hosts', []))
         values += sorted(hosts) + ['.' + host for host in sorted(hosts)]
         entries = dict.fromkeys(item.strip() for v in values for item in v.split(',') if item.strip())
-        print(','.join(entries))
+        return ','.join(entries)
+
+    def bypass(self):
+        print(self.bypass_value())
 
     def ip(self, relay=None):
         if relay is not None:
@@ -668,15 +758,24 @@ class Manager:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['help', 'init', 'start', 'stop', 'restart', 'status', 'sub',
-                        'import', 'update', 'nodes', 'current', 'select', 'auto', 'test', 'ip',
+                        'import', 'update', 'clear', 'codex', 'nodes', 'current', 'select', 'auto', 'test', 'ip',
                         'port', 'bypass', 'ready', '_supervise', '_rebind'])
     parser.add_argument('node', nargs='?')
     parser.add_argument('--binary')
-    parser.add_argument('--stdin', action='store_true', help='Read secret subscription from stdin, never argv')
+    input_source = parser.add_mutually_exclusive_group()
+    input_source.add_argument('--stdin', action='store_true', help='Read secret subscription from stdin, never argv')
+    input_source.add_argument('--file', type=Path, help='Read one subscription from a private text or Markdown file')
+    parser.add_argument('--yes', action='store_true', help='Confirm removing the managed subscription and backups')
     parser.add_argument('--relay', type=int, help='An explicit loopback HTTP port forwarded over SSH')
     args = parser.parse_args()
     os.umask(0o077)
     command = args.command
+    if (args.file or args.stdin) and command != 'import':
+        parser.error('--file and --stdin are only supported for import')
+    if args.yes and command != 'clear':
+        parser.error('--yes is only supported for clear')
+    if command == 'clear' and not args.yes:
+        raise SafeError('运行 proxy_clear --yes 可删除订阅及其备份。')
     if args.relay is not None and command not in ('ready', 'ip'):
         parser.error('--relay is only supported for ready and ip')
     if command == 'help':
@@ -686,11 +785,15 @@ def main():
     if command == '_supervise':
         manager.supervise()
         return
-    if command in ('init', 'start', 'stop', 'restart', 'import', 'update', '_rebind'):
+    if command in ('init', 'start', 'stop', 'restart', 'import', 'update', 'clear', '_rebind'):
         url = None
         if command == 'import':
-            if args.stdin:
-                url = sys.stdin.readline(16384)
+            if args.file:
+                url = subscription_from_file(args.file)
+            elif args.stdin:
+                url = sys.stdin.readline(16385)
+                if len(url) > 16384:
+                    raise SafeError('订阅链接过长。')
             else:
                 # getpass must never fall back to echoing a secret to a captured stream.
                 try:
@@ -714,6 +817,9 @@ def main():
                     manager.setup_systemd()
             elif command in ('import', 'update'):
                 manager.update(url)
+            elif command == 'clear':
+                manager.clear_subscription()
+                print('订阅、节点文件和备份已清理。可重新导入。')
             elif command == '_rebind':
                 manager.rebind()
             else:
@@ -721,6 +827,8 @@ def main():
                     manager.stop()
                 if command in ('start', 'restart'):
                     manager.start()
+            if command in ('import', 'update', 'clear', 'start', 'restart', '_rebind'):
+                manager.sync_codex_proxy()
         if command in ('start', 'restart'):
             manager.wait_ready()
             manager.status()
@@ -729,6 +837,29 @@ def main():
         return
     if command == 'status':
         manager.status()
+    elif command == 'codex':
+        action = args.node or 'apply'
+        if action not in ('apply', 'restart'):
+            raise SafeError('用法：proxy_codex [apply|restart]')
+        with file_lock(manager.data / 'operation.lock'):
+            manager.recover()
+            manager.assert_owned()
+            result = manager.codex_proxy()
+        messages = {'configured': 'Codex 已配置本机 Mihomo 代理。', 'off': '当前没有订阅，已撤销 quick-server 的 Codex 代理。',
+                    'custom': 'Codex 使用自定义代理配置。'}
+        print(messages[result])
+        if action == 'restart':
+            if result == 'custom':
+                raise SafeError('请检查 Codex .env 的自定义代理后重启。')
+            try:
+                env = {key: value for key, value in os.environ.items() if key.lower() not in PROXY_KEYS}
+                process = subprocess.run(['codex', 'app-server', 'daemon', 'restart'], timeout=45, env=env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                raise SafeError('Codex 共享后台重启失败，请查看本机 Codex 版本与进程状态。') from None
+            if process.returncode:
+                raise SafeError('Codex 共享后台重启失败，请查看本机 Codex 版本与进程状态。')
+            print('Codex 共享后台已重启。')
     elif command == 'sub':
         manager.sub_info(manager.live())
     elif command == 'port':

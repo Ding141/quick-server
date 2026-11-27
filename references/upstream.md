@@ -1,9 +1,10 @@
-# 上游依据
+# 发布渠道与回退
 
 实施时核对当前官方版本与接口，不将创建时版本硬编码为“最新版”。
 
 - Codex：[官方仓库与独立安装](https://github.com/openai/codex)、[官方安装脚本](https://github.com/openai/codex/blob/main/scripts/install/install.sh)。首选 `https://chatgpt.com/codex/install.sh`，备用同一仓库 raw 脚本；官方安装器提供 OpenAI releases 与 GitHub Releases 回退。
 - Claude Code 先使用官方安装器的稳定通道。安装入口不可达时使用稳定版清单和官方二进制。若二进制 CDN 不可达，可从官方 npm 平台包提取同版本的原生二进制，校验 npm 包的 SHA-512 和签名清单中的二进制 SHA-256。该路径无需安装 Node.js。签名密钥轮换时核对 [Anthropic 签名文档](https://code.claude.com/docs/en/setup#verify-the-manifest-signature) 与 [官方 npm 安装说明](https://code.claude.com/docs/en/setup#install-with-npm)。
+- CC Switch CLI 通过项目 GitHub 稳定发布获取 x64 或 arm64 的静态 musl 包。校验 GitHub 发布元数据中的 SHA-256，缺失时读取同版本的 `checksums.txt`。解出单个常规文件并通过版本检查后安装。远端下载失败时，可在可用代理准备好后重新运行部署。 [CC Switch CLI 安装说明](https://github.com/SaladDay/cc-switch-cli/blob/main/README_ZH.md#安装) · [官方发布](https://github.com/SaladDay/cc-switch-cli/releases)
 - Mihomo：[官方 Releases](https://github.com/MetaCubeX/mihomo/releases)、[架构命名说明](https://github.com/MetaCubeX/mihomo/wiki/FAQ)、[provider 配置](https://wiki.metacubex.one/en/config/proxy-providers/)、[YAML/URI/Base64 内容](https://wiki.metacubex.one/en/config/proxy-providers/content/)、[REST API](https://wiki.metacubex.one/en/api/)。x86_64 优先 v1/compatible 构建以兼容较老 GPU 主机 CPU。
 - 国内镜像：[TUNA PyPI](https://mirrors.tuna.tsinghua.edu.cn/help/pypi/)、[TUNA Conda](https://mirrors.tuna.tsinghua.edu.cn/help/anaconda/)、[USTC Ubuntu](https://mirrors.ustc.edu.cn/help/ubuntu.html)、[USTC Debian](https://mirrors.ustc.edu.cn/help/debian.html)、[npmmirror 维护方 cnpm](https://github.com/cnpm/binary-mirror-config)。具体仓库/架构/发行版必须实测；不把不存在的 Conda channel 替换为其他 channel。
 - Hugging Face 公开下载可使用 AutoDL 文档列出的公开镜像。Quick Server 将该端点限制在单次匿名 `hf download` 进程。 [AutoDL 学术资源加速](https://www.autodl.com/docs/network_turbo/) · [Hugging Face 令牌环境变量](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)
@@ -23,7 +24,7 @@
 
 目标平台按远端确定，包括 `linux-x64`、`linux-arm64` 及其 `-musl` 变体。若远端连不上 npm 注册表，也一起上传 `claude`。若远端可以访问 `registry.npmjs.org`，可以只传上面四个元数据文件，让安装器获取同版本官方平台包。安装器在临时 GPG keyring 中校验 Anthropic 的签名，再用清单校验原生二进制。执行目标机器上的命令后，验证 `claude --version`，清理本次创建的本机与远端临时文件。
 
-**在远端运行**
+在远端运行以下命令。
 
 ```bash
 bash /path/to/staging/scripts/bootstrap.sh --claude-release-dir /path/to/staging/claude-release
