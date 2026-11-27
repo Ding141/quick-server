@@ -14,6 +14,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,9 +46,11 @@ PROXY_HELP = '''Quick Server 代理命令
 选节点   proxy_nodes  proxy_select [编号或节点名]  proxy_auto
 验证     proxy_test  proxy_ip
 终端开关 proxy_on  proxy_off
+临时转发 proxy_on --relay <SSH 转发端口>
 后台服务 proxy_start  proxy_stop  proxy_restart
 更新订阅 proxy_update
 软件源   quick_server_mirrors [check|apply|official]
+公开模型 quick_server_hf_download <repo_id> [files]
 
 输入 proxy_select 时可选编号，0 表示自动选择，回车取消。
 proxy_on 只开启当前终端的代理。导入和切换节点后可用 proxy_ip 验证出口。'''
@@ -55,6 +58,12 @@ proxy_on 只开启当前终端的代理。导入和切换节点后可用 proxy_i
 
 def node_name(name):
     return name[len(NODE_PREFIX):] if name.startswith(NODE_PREFIX) else name
+
+
+def relay_url(port):
+    if not 1 <= port <= 65535:
+        raise SafeError('SSH 转发端口应为 1–65535 之间的数字。')
+    return f'http://127.0.0.1:{port}'
 
 
 def show_nodes(nodes):
@@ -528,13 +537,17 @@ class Manager:
         values = [os.environ.get(k, '') for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY',
                                                  'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY')]
         expected = '127.0.0.1:' + str(self.state.get('port'))
+        relay_port = os.environ.get('QUICK_SERVER_RELAY_PORT', '')
+        via_relay = relay_port.isdecimal() and any(v == 'http://127.0.0.1:' + relay_port for v in values)
         status = '关闭' if not any(values) else ('开启（quick-server）' if any(expected in v for v in values) else '开启（其他代理）')
+        if via_relay:
+            status = '开启（SSH 转发到本机代理）'
         print('当前终端代理  ' + status)
         self.sub_info(live)
         result = read_json(self.data / 'update-result.json')
         if result:
             print('上次更新  ' + ('成功' if result['ok'] else '失败，已保留原订阅'))
-        if live:
+        if live and not via_relay:
             self.current()
 
     def test(self):
@@ -567,18 +580,21 @@ class Manager:
         entries = dict.fromkeys(item.strip() for v in values for item in v.split(',') if item.strip())
         print(','.join(entries))
 
-    def ip(self):
-        if not self.provider.exists():
-            raise SafeError('请先运行 bash ~/proxy_import.sh 导入订阅，再检查出口。')
-        proxies = api(self.state, '/proxies').get('proxies', {})
-        node, visited = GROUP, set()
-        while node in proxies and proxies[node].get('now') and node not in visited:
-            visited.add(node)
-            node = proxies[node]['now']
-        # The global /proxies map can omit nodes supplied by a file provider.
-        if node not in self.nodes():
-            raise SafeError('当前没有可用的代理节点。运行 proxy_select 选择节点，或用 proxy_test 测速。')
-        proxy = 'http://127.0.0.1:' + str(self.state['port'])
+    def ip(self, relay=None):
+        if relay is not None:
+            proxy = relay_url(relay)
+        else:
+            if not self.provider.exists():
+                raise SafeError('请先运行 bash ~/proxy_import.sh 导入订阅，再检查出口。')
+            proxies = api(self.state, '/proxies').get('proxies', {})
+            node, visited = GROUP, set()
+            while node in proxies and proxies[node].get('now') and node not in visited:
+                visited.add(node)
+                node = proxies[node]['now']
+            # The global /proxies map can omit nodes supplied by a file provider.
+            if node not in self.nodes():
+                raise SafeError('当前没有可用的代理节点。运行 proxy_select 选择节点，或用 proxy_test 测速。')
+            proxy = 'http://127.0.0.1:' + str(self.state['port'])
         for url in ('https://api.ipify.org', 'https://checkip.amazonaws.com'):
             try:
                 value = fetch(url, proxy=proxy, limit=256, timeout=10).decode().strip()
@@ -586,6 +602,8 @@ class Manager:
                 return
             except (SafeError, ValueError):
                 continue
+        if relay is not None:
+            raise SafeError('无法验证转发代理出口。请检查本机代理和 SSH 隧道。')
         raise SafeError('无法验证代理出口。可运行 proxy_test，或更换节点后重试。')
 
     def supervise(self):
@@ -655,9 +673,12 @@ def main():
     parser.add_argument('node', nargs='?')
     parser.add_argument('--binary')
     parser.add_argument('--stdin', action='store_true', help='Read secret subscription from stdin, never argv')
+    parser.add_argument('--relay', type=int, help='An explicit loopback HTTP port forwarded over SSH')
     args = parser.parse_args()
     os.umask(0o077)
     command = args.command
+    if args.relay is not None and command not in ('ready', 'ip'):
+        parser.error('--relay is only supported for ready and ip')
     if command == 'help':
         print(PROXY_HELP)
         return
@@ -715,7 +736,14 @@ def main():
     elif command == 'bypass':
         manager.bypass()
     elif command == 'ready':
-        if not manager.live() or not manager.provider.exists():
+        if args.relay is not None:
+            relay_url(args.relay)
+            try:
+                with socket.create_connection(('127.0.0.1', args.relay), timeout=2):
+                    pass
+            except OSError:
+                raise SafeError('SSH 转发端口不可达。请先在本机启动 SSH 隧道。') from None
+        elif not manager.live() or not manager.provider.exists():
             raise SafeError('请先运行 proxy_start 启动服务，并用 bash ~/proxy_import.sh 导入订阅。')
     elif command == 'nodes':
         nodes = manager.nodes()
@@ -739,7 +767,7 @@ def main():
     elif command == 'test':
         manager.test()
     elif command == 'ip':
-        manager.ip()
+        manager.ip(args.relay)
 
 
 if __name__ == '__main__':

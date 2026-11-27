@@ -11,6 +11,25 @@
 - 在本机 VS Code 的 **输出 → Remote - SSH** 查看当前连接的版本、下载位置和进度。启用 Exec Server 时，日志可能先记录 `cli-alpine-x64` 由本机下载并传输，随后由远端 CLI 下载 `vscode-server-linux-x64`。以实际日志和远端进程的代理环境为准。切换下载端前比较完整包的下载和 SCP 时间，保留正在完成或已安装的 `~/.vscode-server` 缓存。 [Microsoft Remote-SSH 文档](https://code.visualstudio.com/docs/remote/ssh) · [Exec Server 排查](https://github.com/microsoft/vscode-remote-release/wiki/Remote-SSH-troubleshooting)
 - SSH 耗时短且日志已出现 `Found running server`，随后长时间停在 `Installing extensions...` 时，核对 `remote.SSH.defaultExtensions` 与远端已登记的扩展。该规则会在建立连接时提交安装请求。可先在新连接中暂停该列表并查看管理连接和扩展宿主是否启动。变更用户设置会影响其他 SSH 主机，修改前核对用户意图。 [Microsoft 默认扩展设置](https://code.visualstudio.com/docs/remote/ssh#_always-installed-extensions)
 
+## 代理出口排查
+
+`proxy_status` 显示 Mihomo、本机端口及订阅状态。用 `proxy_ip` 或一次已知 HTTPS 请求确认出口。出口失败时，在目标机器检查已导入节点的 DNS 解析与 TCP 握手，只汇报可达数量和错误阶段。TCP 尚未建立时，检查订阅节点端口、服务商状态和目标机器出口策略。TLS 阶段报错时核对节点配置与证书信任链。
+
+若本机已有可用 HTTP 代理，可用 SSH 临时转发。示例中的 `gpu-dev` 和 `7890` 分别替换为目标别名和本机代理端口。
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:17890:127.0.0.1:7890 gpu-dev
+```
+
+在需要代理的远端终端启用该连接并测试出口。
+
+```bash
+proxy_on --relay 17890
+proxy_ip
+```
+
+反向转发只绑定远端回环地址，依赖本机代理和 SSH 会话。远端用 `proxy_off` 清除当前终端的设置，本机结束 SSH 进程会关闭转发。
+
 ## 文件
 
 | 位置 | 用途 |
@@ -39,7 +58,7 @@
 
 `proxy_test` 在隔离临时核心中最多 8 个并发测试节点，按延迟排序，超时/失败置底，不写生产服务的延迟历史或选择器。`proxy_ip` 明确通过本地代理访问出口查询服务，有官方/公开服务回退；无订阅时拒绝把 DIRECT 出口当作代理验收。
 
-`quick_server_mirrors check` 探测实际保存的端点；`quick_server_mirrors official` 仅撤销未被用户改动的受控镜像文件，恢复官方默认。既有配置中的身份信息不打印。Hugging Face 没有内置未经确认的第三方镜像：官方直连失败时使用用户主动开启的代理，保留已有自定义端点，不把访问令牌发送给新增第三方。
+`quick_server_mirrors apply` 用 HTTPS 实测常用软件源。修复已知公共索引后，用 `quick_server_mirrors check` 和相应包管理器确认实际设置。`quick_server_mirrors official` 仅撤销 Quick Server 创建且未被用户改动的镜像文件。`quick_server_hf_download` 为单次公开下载选用已验证端点，并清除该进程的 Hugging Face 令牌输入。私有仓库使用用户的正常官方认证流程。
 
 ## 验证与限制
 

@@ -12,13 +12,18 @@ import sys
 import tempfile
 import urllib.parse
 
-from common import SafeError, atomic_write, digest, private_dir, probe, read_json, save_json
+from common import SafeError, atomic_write, digest, file_lock, private_dir, probe, read_json, save_json
 
 PYPI = 'https://pypi.org/simple'
 TUNA_PYPI = 'https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple'
+USTC_PYPI = 'https://mirrors.ustc.edu.cn/pypi/simple'
+ALIYUN_PYPI = 'https://mirrors.aliyun.com/pypi/simple'
 NPM = 'https://registry.npmjs.org'
 NPM_MIRROR = 'https://registry.npmmirror.com'
 HF = 'https://huggingface.co'
+HF_PUBLIC_MIRROR = 'https://hf-mirror.com'
+PYPI_INDEXES = (PYPI, TUNA_PYPI, USTC_PYPI, ALIYUN_PYPI, 'https://pypi.tuna.tsinghua.edu.cn/simple')
+PACKAGE_INDEXES = {'pip': PYPI_INDEXES, 'uv': PYPI_INDEXES, 'npm': (NPM, NPM_MIRROR)}
 
 
 def capture(command):
@@ -32,9 +37,45 @@ def capture(command):
 
 def choose(official, mirror, timings):
     a, b = timings.get(official), timings.get(mirror)
-    if b is not None and (a is None or (a > 2 and b < a / 2)):
+    if b is not None and (a is None or (a >= 1 and b < a / 2)):
         return mirror
     return official
+
+
+def public_https(url):
+    """Normalize credential-free HTTP(S) endpoints for TLS probes and policy checks."""
+    try:
+        parts = urllib.parse.urlsplit(url or '')
+        if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or parts.port not in (None, 80 if parts.scheme == 'http' else 443)):
+            return None
+    except (ValueError, TypeError):
+        return None
+    host = parts.netloc if parts.port is None else parts.netloc.rsplit(':', 1)[0]
+    return parts._replace(scheme='https', netloc=host.lower(),
+                          path=parts.path.rstrip('/')).geturl()
+
+
+def index_probe(name, url):
+    endpoint = public_https(url)
+    if not endpoint:
+        return None
+    if name in ('pip', 'uv'):
+        return endpoint if endpoint not in PYPI_INDEXES else endpoint + '/pip/'
+    if name == 'npm':
+        return endpoint if endpoint not in PACKAGE_INDEXES['npm'] else endpoint + '/npm/latest'
+    return endpoint + '/openai-community/gpt2/resolve/main/config.json'
+
+
+def conda_channel_url(channel):
+    if isinstance(channel, str):
+        return channel
+    if not isinstance(channel, dict) or channel.get('auth') or channel.get('token'):
+        return None
+    scheme, location, name = (channel.get(key) for key in ('scheme', 'location', 'name'))
+    if scheme in ('http', 'https') and isinstance(location, str) and isinstance(name, str):
+        return scheme + '://' + location.rstrip('/') + '/' + name
+    return None
 
 
 class Mirrors:
@@ -47,6 +88,20 @@ class Mirrors:
         self.read_only = False
         self.xdg = Path(os.environ.get('XDG_CONFIG_HOME', str(self.home / '.config')))
 
+    def backup_safe_write(self, path, text):
+        """Change a generated user config, or create a new one over a public system default."""
+        path = Path(path)
+        if not path.exists():
+            return self.create(path, text)
+        entry = self.state['owned'].get(str(path), {})
+        if path.is_symlink() or entry.get('restore') or not entry.get('sha256'):
+            return False
+        if digest(path.read_bytes()) != entry['sha256']:
+            return False
+        atomic_write(path, text, keep_backup=True)
+        entry['sha256'] = digest(path.read_bytes())
+        return True
+
     def create(self, path, text):
         path = Path(path)
         if path.exists() or path.is_symlink():
@@ -57,20 +112,36 @@ class Mirrors:
 
     def record(self, name, url=None, outcome='preserved', ok=None):
         # Do not persist credential-bearing URLs from existing configuration.
+        try:
+            host = urllib.parse.urlsplit(url).hostname if url else None
+        except (ValueError, TypeError):
+            host = None
         self.results[name] = {'outcome': outcome, 'ok': ok,
-                              'host': urllib.parse.urlsplit(url).hostname if url else None}
+                              'host': host}
 
-    def existing_pip(self):
-        if os.environ.get('PIP_INDEX_URL'):
-            return os.environ['PIP_INDEX_URL'], True
-        paths = [Path('/etc/pip.conf'), self.home / '.pip/pip.conf', self.xdg / 'pip/pip.conf']
+    def pip_site_paths(self):
+        paths = [Path(sys.prefix) / 'pip.conf']
         if os.environ.get('VIRTUAL_ENV'):
             paths.append(Path(os.environ['VIRTUAL_ENV']) / 'pip.conf')
+        return paths
+
+    def existing_pip(self):
+        if os.environ.get('PIP_NO_INDEX'):
+            return None, True
+        if os.environ.get('PIP_INDEX_URL'):
+            return os.environ['PIP_INDEX_URL'], True
+        globals_ = os.environ.get('XDG_CONFIG_DIRS', '/etc/xdg').split(os.pathsep)
+        paths = [Path(p) / 'pip/pip.conf' for p in globals_ if p]
+        paths += [Path('/etc/pip.conf'), self.home / '.pip/pip.conf', self.xdg / 'pip/pip.conf']
+        paths += self.pip_site_paths()
         if os.environ.get('PIP_CONFIG_FILE'):
             paths.append(Path(os.environ['PIP_CONFIG_FILE']))
         config = configparser.RawConfigParser()
         try:
             found = config.read([str(p) for p in paths])
+            if config.get('install', 'no-index', fallback=config.get('global', 'no-index', fallback='')).lower() in (
+                    '1', 'yes', 'true', 'on'):
+                return None, True
             url = config.get('install', 'index-url', fallback=config.get('global', 'index-url', fallback=PYPI))
             return url, bool(found or os.environ.get('PIP_CONFIG_FILE') or os.environ.get('PIP_EXTRA_INDEX_URL'))
         except configparser.Error:
@@ -113,32 +184,63 @@ class Mirrors:
                     url = line.split('=', 1)[1].strip()
         return url, present
 
+    def write_index(self, name, selected):
+        env = os.environ
+        if name == 'pip':
+            if any(env.get(k) for k in ('PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_CONFIG_FILE', 'PIP_NO_INDEX')):
+                return False
+            if any(path.exists() for path in self.pip_site_paths()):
+                return False
+            path = self.xdg / 'pip/pip.conf'
+            text = f'[global]\nindex-url = {selected}\n\n[install]\nindex-url = {selected}\n'
+        elif name == 'uv':
+            if any(env.get(k) for k in ('UV_INDEX_URL', 'UV_DEFAULT_INDEX', 'UV_INDEX', 'UV_EXTRA_INDEX_URL', 'UV_CONFIG_FILE')):
+                return False
+            path = self.xdg / 'uv/uv.toml'
+            text = f'[[index]]\nurl = "{selected}"\ndefault = true\n'
+        else:
+            if any(env.get(k) for k in ('NPM_CONFIG_REGISTRY', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG',
+                                        'npm_config_userconfig')):
+                return False
+            path = self.home / '.npmrc'
+            text = 'registry=' + selected + '\n'
+        return self.backup_safe_write(path, text)
+
     def apply(self):
         current = {'pip': self.existing_pip(), 'uv': self.existing_uv(), 'npm': self.existing_npm(),
                    'huggingface': (os.environ.get('HF_ENDPOINT', HF), True)}
-        urls = {PYPI, TUNA_PYPI, NPM, NPM_MIRROR, HF}
-        urls.update(url for url, _ in current.values() if url)
+        probes = {(name, url): index_probe(name, url)
+                  for name, options in PACKAGE_INDEXES.items() for url in options}
+        probes.update({(name, url): index_probe(name, url) for name, (url, _) in current.items()})
+        for endpoint in (HF, HF_PUBLIC_MIRROR):
+            probes[('huggingface', endpoint)] = index_probe('huggingface', endpoint)
+        urls = sorted({url for url in probes.values() if url})
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             timings = dict(zip(urls, pool.map(probe, urls)))
         for name, (url, exists) in current.items():
-            official = NPM if name == 'npm' else PYPI
-            mirror = NPM_MIRROR if name == 'npm' else TUNA_PYPI
-            if exists or name == 'huggingface':
-                self.record(name, url, 'preserved; proxy on demand if unavailable', timings.get(url) is not None)
+            endpoint = probes[name, url]
+            reachable = timings.get(endpoint) is not None if endpoint else None
+            options = PACKAGE_INDEXES.get(name, ())
+            known = public_https(url) in options
+            if self.read_only or not options or (exists and (reachable or not known)):
+                self.record(name, url, 'current endpoint', reachable)
                 continue
-            selected = choose(official, mirror, timings)
-            if self.read_only:
-                selected = official
-            changed = False
-            if selected != official:
-                if name == 'pip':
-                    changed = self.create(self.xdg / 'pip/pip.conf', '[global]\nindex-url = ' + selected + '\n')
-                elif name == 'uv':
-                    changed = self.create(self.xdg / 'uv/uv.toml', '[[index]]\nurl = "' + selected + '"\ndefault = true\n')
-                elif name == 'npm':
-                    changed = self.create(self.home / '.npmrc', 'registry=' + selected + '\n')
-            self.record(name, selected, 'mirror selected' if changed else 'official/default preserved',
-                        timings.get(selected) is not None)
+            options_timings = {candidate: timings.get(probes[name, candidate]) for candidate in options}
+            available = [candidate for candidate in options if options_timings[candidate] is not None]
+            if not available:
+                self.record(name, url, 'no verified package source', reachable)
+                continue
+            fastest = min(available, key=options_timings.get)
+            selected = choose(options[0], fastest, options_timings)
+            if public_https(url) == selected:
+                self.record(name, url, 'current endpoint', reachable)
+            elif self.write_index(name, selected):
+                self.record(name, selected, 'verified user index configured', True)
+            else:
+                self.record(name, url, 'explicit or modified configuration retained', reachable)
+        hf_public = next((endpoint for endpoint in (HF, HF_PUBLIC_MIRROR)
+                          if timings.get(probes['huggingface', endpoint]) is not None), None)
+        self.record('huggingface_public', hf_public, 'public downloads only', bool(hf_public))
         self.conda()
         self.apt()
         self.state['results'] = self.results
@@ -146,48 +248,75 @@ class Mirrors:
         self.show()
 
     def conda(self):
-        if not shutil.which('conda'):
+        executable = shutil.which('conda')
+        if not executable:
+            for path in (Path(sys.executable).parent / 'conda', self.home / 'miniconda3/bin/conda', Path('/opt/conda/bin/conda')):
+                if path.is_file() and os.access(path, os.X_OK):
+                    executable = str(path)
+                    break
+        if not executable:
             self.record('conda', outcome='not installed; left unchanged')
             return
         try:
-            sources = json.loads(capture(['conda', 'config', '--show-sources', '--json']) or 'null')
-            conf = json.loads(capture(['conda', 'config', '--show', 'default_channels', 'channels', 'channel_alias', 'custom_channels', '--json']) or '{}')
+            sources = json.loads(capture([executable, 'config', '--show-sources', '--json']) or 'null')
+            conf = json.loads(capture([executable, 'config', '--show', 'default_channels', 'channels',
+                                       'channel_alias', 'custom_channels', '--json']) or '{}')
         except ValueError:
             self.record('conda', outcome='unrecognized config preserved')
             return
-        urls = conf.get('default_channels', [])
+        urls = [conda_channel_url(channel) for channel in conf.get('default_channels', [])]
         # Existing explicit channels/CONDARC may be essential to CUDA; never reorder them.
-        explicit = sources is None or bool(sources) or any(k.startswith('CONDA_CHANNEL') or k == 'CONDARC' for k in os.environ)
-        if not urls or any(not isinstance(url, str) for url in urls):
+        explicit = sources is None or any(source != 'envvars' for source in (sources or {})) or any(
+            k.startswith('CONDA_CHANNEL') or k == 'CONDARC' for k in os.environ)
+        if any(url is None for url in urls) or (not urls and not conf.get('channels')):
             self.record('conda', outcome='unknown channels preserved; endpoint check pending')
             return
-        subdir = capture(['conda', 'info', '--json'])
+        subdir = capture([executable, 'info', '--json'])
         try:
-            subdir = json.loads(subdir).get('subdir', 'linux-64')
+            info = json.loads(subdir)
+            subdir = info.get('subdir') or info.get('platform')
         except ValueError:
             self.record('conda', outcome='could not detect platform; preserved')
             return
-        suffix = '/' + subdir + '/repodata.json'
+        if not isinstance(subdir, str) or not re.fullmatch(r'[a-z0-9-]+', subdir):
+            self.record('conda', outcome='could not detect platform; preserved')
+            return
+        platforms = tuple(dict.fromkeys((subdir, 'noarch')))
         if explicit:
             endpoints = []
             for channel in conf.get('channels', []):
                 if not isinstance(channel, str):
+                    url = conda_channel_url(channel)
+                    if url:
+                        endpoints.append(url)
                     continue
                 if channel == 'defaults':
                     endpoints.extend(urls)
-                elif channel.startswith('https://'):
+                elif channel.startswith(('https://', 'http://')):
                     endpoints.append(channel)
                 elif channel != 'nodefaults':
                     base = conf.get('custom_channels', {}).get(channel, conf.get('channel_alias', 'https://conda.anaconda.org'))
-                    if isinstance(base, str):
+                    if isinstance(base, dict):
+                        url = conda_channel_url(base)
+                        if url:
+                            endpoints.append(url if base.get('name') else url.rstrip('/') + '/' + channel)
+                    elif isinstance(base, str):
                         endpoints.append(base.rstrip('/') + '/' + channel)
-            checks = [url.rstrip('/') + suffix for url in endpoints]
+            bases = [public_https(url) for url in endpoints]
+            checks = list(dict.fromkeys(base + '/' + platform + '/repodata.json'
+                                        for base in bases if base for platform in platforms))
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 reachable = list(pool.map(probe, checks))
-            self.record('conda', outcome='existing channel order/config preserved; checked %d endpoints' % len(checks),
-                        ok=all(t is not None for t in reachable) if reachable else None)
+            failed = any(t is None for t in reachable)
+            ok = False if failed else True if reachable and all(bases) else None
+            self.record('conda', outcome='existing channels; verified %d/%d indexes' %
+                        (sum(t is not None for t in reachable), len(checks)), ok=ok)
             return
-        if all(probe(url.rstrip('/') + suffix) is not None for url in urls):
+        if not urls:
+            self.record('conda', outcome='no default channel endpoints')
+            return
+        if urls and all(probe(url.rstrip('/') + '/' + platform + '/repodata.json') is not None
+                        for url in urls for platform in platforms):
             self.record('conda', outcome='official channels reachable; preserved', ok=True)
             return
         if self.read_only:
@@ -199,7 +328,7 @@ class Mirrors:
                 self.record('conda', outcome='unknown channel preserved')
                 return
             candidate = url.replace('https://repo.anaconda.com', 'https://mirrors.tuna.tsinghua.edu.cn/anaconda', 1)
-            if any(probe(candidate.rstrip('/') + '/' + platform + '/repodata.json') is None for platform in (subdir, 'noarch')):
+            if any(probe(candidate.rstrip('/') + '/' + platform + '/repodata.json') is None for platform in platforms):
                 self.record('conda', outcome='mirror unavailable for required platform; preserved', ok=False)
                 return
             replacements.append(candidate)
@@ -295,7 +424,8 @@ try:
 finally:
     if os.path.exists(tmp): os.unlink(tmp)
 '''
-        python = '/usr/bin/python3'
+        # When already root, reuse the selected runtime. sudo runs only the system interpreter.
+        python = '/usr/bin/python3' if priv else sys.executable
         if not Path(python).exists():
             return False
         return subprocess.run(priv + [python, '-c', helper, str(source), str(dest)],
@@ -326,7 +456,23 @@ finally:
 
     def show(self):
         for name, result in self.results.items():
-            print('%s: %s; reachable=%s' % (name, result['outcome'], result['ok']))
+            print('%s: %s; host=%s; reachable=%s' % (name, result['outcome'], result['host'] or '-', result['ok']))
+
+    def hf_download(self, args):
+        if not args or any(arg == '--token' or arg.startswith('--token=') for arg in args):
+            raise SafeError('Use quick_server_hf_download <repo_id> [files] for anonymous public downloads.')
+        result = self.state['results'].get('huggingface_public', {})
+        endpoints = {urllib.parse.urlsplit(url).hostname: url for url in (HF, HF_PUBLIC_MIRROR)}
+        endpoint = endpoints.get(result.get('host'))
+        if not result.get('ok') or not endpoint:
+            raise SafeError('Run quick_server_mirrors apply to verify a public Hugging Face endpoint.')
+        executable = shutil.which('hf') or shutil.which('huggingface-cli')
+        if not executable:
+            raise SafeError('Install huggingface_hub in the intended environment to use the hf download command.')
+        env = {k: v for k, v in os.environ.items() if k not in (
+            'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HUGGINGFACEHUB_API_TOKEN')}
+        env.update(HF_ENDPOINT=endpoint, HF_TOKEN_PATH=os.devnull, HF_HUB_DISABLE_IMPLICIT_TOKEN='1')
+        os.execve(executable, [executable, 'download', *args], env)
 
 
 def apt_mirror(uri):
@@ -372,12 +518,16 @@ if __name__ == '__main__':
     try:
         action = sys.argv[1] if len(sys.argv) > 1 else 'check'
         manager = Mirrors()
-        if action == 'official':
-            manager.official()
-        elif action in ('apply', 'check'):
-            if action == 'check':
-                manager.read_only = True
-            manager.apply()
+        if action == 'hf-download':
+            manager.hf_download(sys.argv[2:])
+        elif action in ('official', 'apply', 'check'):
+            with file_lock(manager.root / 'mirrors.lock'):
+                manager = Mirrors()
+                if action == 'official':
+                    manager.official()
+                else:
+                    manager.read_only = action == 'check'
+                    manager.apply()
         else:
             raise SafeError('Use apply, check or official')
     except SafeError as exc:

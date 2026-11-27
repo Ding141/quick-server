@@ -229,6 +229,15 @@ class ProxyConfiguration(unittest.TestCase):
         self.assertIn('192.0.2.10', output.getvalue())
         self.assertEqual(fetch.call_args[1]['proxy'], 'http://127.0.0.1:' + str(self.manager.state['port']))
 
+    def test_ip_can_verify_an_explicit_relay_without_using_the_subscription(self):
+        with mock.patch('proxyctl.api') as api, mock.patch('proxyctl.fetch', return_value=b'192.0.2.15') as fetch:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.manager.ip(relay=17890)
+        api.assert_not_called()
+        self.assertEqual(fetch.call_args[1]['proxy'], 'http://127.0.0.1:17890')
+        with self.assertRaises(common.SafeError):
+            self.manager.ip(relay=65536)
+
     def test_pid_reuse_is_not_our_process(self):
         common.save_json(self.manager.pid_file, {'pid': 123, 'identity': 'old'})
         with mock.patch('proxyctl.process_identity', return_value='new'):
@@ -280,6 +289,63 @@ class MirrorSelection(unittest.TestCase):
                 manager.official()
             self.assertFalse(one.exists())
             self.assertEqual(two.read_text(), 'user edited')
+
+    def test_unreachable_public_pip_default_gets_a_verified_user_override(self):
+        timings = {mirrors.PYPI + '/pip/': 2.0, mirrors.USTC_PYPI + '/pip/': 0.3,
+                   mirrors.NPM + '/npm/latest': 0.2, mirrors.HF_PUBLIC_MIRROR +
+                   '/openai-community/gpt2/resolve/main/config.json': 0.2}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
+            manager = mirrors.Mirrors(temp)
+            legacy = Path(temp) / '.pip/pip.conf'
+            common.atomic_write(legacy, '[global]\nindex-url = ' + mirrors.ALIYUN_PYPI + '\n')
+            with mock.patch.object(manager, 'pip_site_paths', return_value=[]), \
+                 mock.patch.object(manager, 'conda'), mock.patch.object(manager, 'apt'), \
+                 mock.patch.object(mirrors, 'probe', side_effect=timings.get), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                manager.apply()
+                self.assertEqual(manager.existing_pip()[0], mirrors.USTC_PYPI)
+                self.assertTrue(manager.results['pip']['ok'])
+                manager.read_only = True
+                manager.apply()
+            self.assertIn(mirrors.ALIYUN_PYPI, legacy.read_text())
+            self.assertEqual(manager.results['pip']['host'], 'mirrors.ustc.edu.cn')
+            self.assertEqual(manager.results['huggingface_public']['host'], 'hf-mirror.com')
+
+    def test_conda_24_channel_objects_are_probed_with_noarch(self):
+        channel = {'scheme': 'https', 'location': 'repo.anaconda.com', 'name': 'pkgs/main',
+                   'auth': None, 'token': None, 'platform': None, 'package_filename': None}
+        conf = {'channels': ['defaults'], 'default_channels': [channel]}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True):
+            manager = mirrors.Mirrors(temp)
+            with mock.patch.object(mirrors.shutil, 'which', return_value='/fake/conda'), \
+                 mock.patch.object(mirrors, 'capture', side_effect=[
+                     json.dumps({'/user/.condarc': {'channels': ['defaults']}}),
+                     json.dumps(conf), '{"subdir":"linux-64"}',
+                 ]), mock.patch.object(mirrors, 'probe', return_value=0.1) as probe:
+                manager.conda()
+            self.assertTrue(manager.results['conda']['ok'])
+            self.assertCountEqual([item.args[0] for item in probe.call_args_list], [
+                'https://repo.anaconda.com/pkgs/main/linux-64/repodata.json',
+                'https://repo.anaconda.com/pkgs/main/noarch/repodata.json',
+            ])
+            self.assertFalse((Path(temp) / '.condarc').exists())
+
+    def test_public_hf_download_does_not_inherit_credentials(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
+                'HF_TOKEN': 'fixture', 'HF_TOKEN_PATH': '/some/private/token', 'HF_ENDPOINT': mirrors.HF}):
+            manager = mirrors.Mirrors(temp)
+            manager.state['results']['huggingface_public'] = {'host': 'hf-mirror.com', 'ok': True}
+            with mock.patch.object(mirrors.shutil, 'which', return_value='/test/hf'), \
+                 mock.patch.object(os, 'execve') as launch:
+                with self.assertRaises(common.SafeError):
+                    manager.hf_download(['org/model', '--token=fixture'])
+                launch.assert_not_called()
+                manager.hf_download(['org/model', 'config.json'])
+            env = launch.call_args.args[2]
+            self.assertEqual(env['HF_ENDPOINT'], mirrors.HF_PUBLIC_MIRROR)
+            self.assertEqual(env['HF_HUB_DISABLE_IMPLICIT_TOKEN'], '1')
+            self.assertEqual(env['HF_TOKEN_PATH'], os.devnull)
+            self.assertNotIn('HF_TOKEN', env)
 
 
 class InstallHelpers(unittest.TestCase):

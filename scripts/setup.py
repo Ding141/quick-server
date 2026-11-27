@@ -532,7 +532,9 @@ def configure_proxy():
 def configure_mirrors():
     from mirrors import Mirrors
     manager = Mirrors()
-    manager.apply()
+    with file_lock(manager.root / 'mirrors.lock'):
+        manager = Mirrors()
+        manager.apply()
     # Direct-bypass existing selected custom mirrors only when their direct probe worked.
     hosts = [v['host'] for k, v in manager.results.items()
              if v.get('host') and v.get('ok') and k in ('pip', 'uv', 'npm')]
@@ -542,8 +544,10 @@ def configure_mirrors():
         with file_lock(proxy.data / 'operation.lock'):
             proxy.recover()
             proxy.set_direct_hosts(hosts)
-    if any(value.get('ok') is False for value in manager.results.values()):
-        raise SafeError('Some endpoints could not be verified; see private mirrors.json and use proxy on demand')
+    remaining = [name for name, value in manager.results.items() if value.get('ok') is False
+                 and not (name == 'huggingface' and manager.results['huggingface_public']['ok'])]
+    if remaining:
+        raise SafeError('Could not verify software sources: ' + ', '.join(remaining) + '. See mirrors.json.')
     return manager.results
 
 
@@ -553,7 +557,7 @@ def verify():
 test "$(locale charmap 2>/dev/null | tr '[:lower:]' '[:upper:]' | tr -d '-')" = UTF8 || exit 11
 command -v codex >/dev/null && codex --version >/dev/null 2>&1 || exit 12
 command -v claude >/dev/null && claude --version >/dev/null 2>&1 || exit 13
-for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors; do
+for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors quick_server_hf_download; do
     command -v "$c" >/dev/null || exit 14
 done
 test -z "${http_proxy-}${https_proxy-}${HTTP_PROXY-}${HTTPS_PROXY-}${all_proxy-}${ALL_PROXY-}" || exit 15

@@ -84,6 +84,7 @@ proxy_ip
 | 命令 | 用法 |
 | --- | --- |
 | `proxy_on` | 为当前终端设置代理环境变量。 |
+| `proxy_on --relay 17890` | 当前终端改用已建立的 SSH 反向转发。 |
 | `proxy_off` | 清除当前终端的代理环境变量，保留 `NO_PROXY`。 |
 | `proxy_start` | 启动用户级服务并等待本机 API 就绪。 |
 | `proxy_stop` | 停止用户级服务。 |
@@ -98,6 +99,9 @@ proxy_ip
 | `quick_server_mirrors` 或 `quick_server_mirrors check` | 探测端点并更新检查结果。 |
 | `quick_server_mirrors apply` | 按实测结果应用镜像策略，保留已有自定义配置。 |
 | `quick_server_mirrors official` | 撤销 Quick Server 创建且未被修改的镜像配置。 |
+| `quick_server_hf_download openai-community/gpt2 config.json` | 从已验证的 Hugging Face 公开端点匿名下载，使用当前环境里的 `hf`。 |
+
+每次配置服务器都会应用并检查 pip、uv、Conda、npm、APT 和 Hugging Face 软件源。pip 和 uv 会用真实包索引探测 PyPI、清华、中科大等已知公共源。Conda 检查现有频道在目标平台和 `noarch` 上的索引。Hugging Face 的公开下载入口使用单次匿名调用，官方登录和私有仓库仍走原有端点。
 
 ## 安装与运行原理
 
@@ -121,5 +125,6 @@ proxy_ip
 - **VS Code 正在下载服务器**。在「输出 → Remote - SSH」确认当前下载的是启动器还是完整服务端，以及实际下载位置。启用 Exec Server 时可能先从本机传启动器，再由远端下载完整包。已安装的同版本包通常可在 `~/.vscode-server` 复用。 [Microsoft Remote-SSH 文档](https://code.visualstudio.com/docs/remote/ssh)
 - **SSH 已连接，但 VS Code 一直正在打开远程**。若日志在 `Installing extensions...` 停住，检查 `remote.SSH.defaultExtensions` 中的自动安装清单和远端已安装项。确认设置影响范围后，可暂停该清单并用新连接验证。 [Remote-SSH 排查](references/operations.md#vs-code-remote-ssh-排查)
 - **Claude Code 下载失败**。执行阶段仍会继续验证其他工具，可用签名发布文件续装。 [Claude Code 回退](references/upstream.md#claude-code-签名清单回退)
+- **Mihomo 在运行，但 `proxy_ip` 失败**。先检查订阅节点能否从服务器建立 TCP 连接。若仅本机 Clash 可用，可以将本机 HTTP 代理转发到远端回环地址。 [代理出口排查](references/operations.md#代理出口排查)
 
 代码验证见 [运行与维护](references/operations.md#验证与限制)。
