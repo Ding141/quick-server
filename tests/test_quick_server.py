@@ -402,6 +402,61 @@ class MirrorSelection(unittest.TestCase):
 
 
 class InstallHelpers(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux CLI installer')
+    def test_agy_installs_without_login_and_reuses_existing_version(self):
+        installer = b"""#!/bin/bash
+set -eu
+test "$1" = --dir
+test "$2" = "$HOME"
+cat > "$2/agy" <<'EOF'
+#!/bin/sh
+test "$1" = --version || exit 1
+echo 1.2.3
+EOF
+chmod +x "$2/agy"
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            dest = home / '.local/bin'
+            dest.mkdir(parents=True)
+            for name in ('bash', 'cat', 'chmod'):
+                (home / name).symlink_to(shutil.which(name))
+            with mock.patch.object(setup, 'HOME', home), \
+                 mock.patch.dict(os.environ, PATH=str(dest) + ':' + str(home)), \
+                 mock.patch.object(setup.platform, 'machine', return_value='x86_64'), \
+                 mock.patch.object(setup, 'routes', return_value=[None]), \
+                 mock.patch.object(setup, 'download', return_value=installer) as download:
+                result = setup.install_cli('agy')
+                self.assertEqual(result, {'path': str(dest / 'agy'), 'version': '1.2.3', 'action': 'installed'})
+                self.assertEqual(setup.install_cli('agy')['action'], 'preserved')
+                download.assert_called_once_with(['https://antigravity.google/cli/install.sh'], limit=2 * 1024 * 1024)
+            self.assertEqual(list(dest.iterdir()), [dest / 'agy'])
+
+    def test_agy_rejects_incomplete_install_and_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            target = home / '.local/bin/agy'
+            target.parent.mkdir(parents=True)
+
+            def incomplete(args, **kwargs):
+                (Path(args[-1]) / 'agy').write_bytes(b'incomplete')
+                if not kwargs['env'].get('https_proxy'):
+                    raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+                return subprocess.CompletedProcess(args, 0)
+
+            with mock.patch.object(setup, 'HOME', home), \
+                 mock.patch.object(setup, 'routes', return_value=[None, 'http://127.0.0.1:7890']), \
+                 mock.patch.object(setup, 'run', side_effect=incomplete) as run, \
+                 mock.patch.object(setup, 'version', return_value=None):
+                with self.assertRaises(common.SafeError):
+                    setup.install_agy(b'#!/bin/bash')
+                self.assertEqual(list(target.parent.iterdir()), [])
+                target.write_bytes(b'previous')
+                with self.assertRaisesRegex(common.SafeError, 'preserved'):
+                    setup.install_agy(b'#!/bin/bash')
+                self.assertEqual(target.read_bytes(), b'previous')
+                self.assertEqual(run.call_count, 2)
+
     def test_cc_switch_checks_release_digest_before_publishing(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)

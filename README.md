@@ -1,6 +1,6 @@
 # Quick Server
 
-Quick Server 通过 SSH 配置 AutoDL 等 Linux 服务器的 AI 开发环境。它安装 Codex CLI、Claude Code、CC Switch CLI 和用户级 Mihomo，配置 UTF-8，并在每次部署时应用、验证常用软件源。已有可运行的工具会继续使用。
+Quick Server 通过 SSH 配置 AutoDL 等 Linux 服务器的 AI 开发环境。它安装 Codex CLI、Claude Code、Google Antigravity CLI（`agy`）、CC Switch CLI 和用户级 Mihomo，配置 UTF-8，并在每次部署时应用、验证常用软件源。已有可运行的工具会继续使用。
 
 ## 安装技能
 
@@ -33,10 +33,13 @@ $quick-server 通过 SSH 连接 gpu-dev，配置并验证 Linux AI 开发环境�
 ~~~bash
 codex --version
 claude --version
+agy --version
 cc-switch --version
 proxy_status
 quick_server_mirrors check
 ~~~
+
+Google Antigravity CLI 使用 [Google 官方安装器](https://antigravity.google/docs/getting-started/?tab=cli)，通过版本检查后安装到服务器的 `~/.local/bin/agy`。部署不会发起账号登录。若 Google 下载较慢，可按 [agy 下载回退](references/upstream.md#agy-下载回退) 处理。
 
 CC Switch CLI 默认下载适合服务器架构的官方 Linux musl 发布包，核对 SHA-256 后安装到 `~/.local/bin/cc-switch`。运行 `cc-switch` 打开交互界面，账号与供应商设置可在里面管理。 [CC Switch CLI 中文文档](https://github.com/SaladDay/cc-switch-cli/blob/main/README_ZH.md)
 

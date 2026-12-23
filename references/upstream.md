@@ -10,6 +10,17 @@
 - Hugging Face 公开下载可使用 AutoDL 文档列出的公开镜像。Quick Server 将该端点限制在单次匿名 `hf download` 进程。 [AutoDL 学术资源加速](https://www.autodl.com/docs/network_turbo/) · [Hugging Face 令牌环境变量](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)
 - 配置优先级：[uv](https://docs.astral.sh/uv/concepts/configuration-files/)、[pip](https://pip.pypa.io/en/stable/topics/configuration/)、[npm](https://docs.npmjs.com/cli/configuring-npm/npmrc)、[Hugging Face](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)。
 
+## agy 下载回退
+
+优先使用 [Google Antigravity CLI 官方安装脚本](https://antigravity.google/cli/install.sh)。脚本按 Linux 架构选择版本，要求 glibc。Quick Server 对每条网络路径的安装过程限时 180 秒。失败时查看报告的 `agy` 项，其他 CLI 的安装结果会保留。
+
+若服务器下载大文件过慢，可从能访问 Google 的本机中转 Linux 包。只在目标服务器上解包、安装和执行。
+
+1. 从当前官方脚本读取 `DOWNLOAD_BASE_URL`。在服务器获取该地址下的 `/manifests/linux_amd64.json`（x86_64）或 `/manifests/linux_arm64.json`（aarch64），保留清单中的 `version`、`url`、`sha512`。
+2. 用清单的 HTTPS 地址下载原始包，通过 SCP 传到服务器私有临时目录。用 `sha512sum` 与服务器取得的清单比对。校验不符时停止，重新核对发布版本。
+3. 对 `.tar.gz` 包仅解出 `antigravity` 普通文件，单文件发布则直接使用已校验的二进制。加执行权限，核对 `--version` 和清单版本。目标不存在时将其安装为 `~/.local/bin/agy`，运行 `agy install --dir "$HOME/.local/bin"`，跳过登录。
+4. 重跑 `bootstrap.sh` 复用已安装的版本并刷新报告。在新 SSH 终端运行 `agy --version`，清理本次中转文件。
+
 ## Claude Code 签名清单回退
 
 当远端连不上 Anthropic CDN 的元数据时，在能访问官方源的本机建临时目录。先取稳定版号，再下载下表中对应的文件。使用完整 HTTPS URL，保持签名清单和签名文件的原始字节。

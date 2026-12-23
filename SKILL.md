@@ -1,11 +1,11 @@
 ---
 name: quick-server
-description: 通过 SSH 配置和维护用户指定的 AutoDL 或 Linux AI 开发服务器。安装 Codex、Claude Code、CC Switch CLI 和 Mihomo，处理订阅与 Codex 代理，应用并验证常用软件源。
+description: 通过 SSH 配置和维护用户指定的 AutoDL 或 Linux AI 开发服务器。安装 Codex、Claude Code、Google Antigravity CLI（agy）、CC Switch CLI 和 Mihomo，处理订阅与 Codex 代理，应用并验证常用软件源。
 ---
 
 # Quick Server
 
-通过已授权的 SSH 会话完成实际部署或维护，并核对指定服务器上的结果。
+通过已授权的 SSH 会话完成实际部署或维护，并核对指定服务器上的结果。所有 CLI 都在远端安装，默认只检查版本，不发起账号登录。
 
 1. **连接。** 用用户给出的 SSH 别名或连接参数，以 `ssh -T -o BatchMode=yes <别名> true` 核对公钥登录和目标。需要输密码、修复公钥、排查 VS Code 时，读 [运行与排查](references/operations.md)。账号认证的修改需由用户授权。
 2. **部署。** 上传 `scripts/` 到远端用户的私有临时目录，运行 `bash <临时目录>/scripts/bootstrap.sh`。脚本复用兼容的 Python 和已安装工具，依次配置 Shell、Mihomo、软件源及 CLI。每次部署都应用并验证 pip、uv、Conda、npm、APT 和 Hugging Face。退出码 `2` 时读 `~/.config/quick-server/report.json`，重试失败项。官方下载安装失败时查 [发布渠道与回退](references/upstream.md)。

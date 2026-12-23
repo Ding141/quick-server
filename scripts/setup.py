@@ -69,7 +69,7 @@ def detect():
         raise SafeError('Run this helper on the target Linux server')
     tools = {}
     for name in ('curl', 'wget', 'git', 'jq', 'unzip', 'python3', 'python', 'conda', 'uv', 'npm',
-                 'node', 'nvidia-smi', 'nvcc', 'codex', 'claude', 'cc-switch', 'mihomo', 'bash', 'zsh'):
+                 'node', 'nvidia-smi', 'nvcc', 'codex', 'claude', 'cc-switch', 'agy', 'mihomo', 'bash', 'zsh'):
         tools[name] = shutil.which(name)
     container = Path('/.dockerenv').exists() or Path('/run/.containerenv').exists()
     if Path('/proc/1/cgroup').exists():
@@ -293,17 +293,58 @@ def install_cc_switch():
     return {'path': str(target), 'version': installed_version, 'action': 'installed'}
 
 
+def installer_env(route):
+    env = os.environ.copy()
+    for key in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+        env.pop(key, None)
+    if route:
+        env.update(http_proxy=route, https_proxy=route, HTTP_PROXY=route, HTTPS_PROXY=route)
+    return env
+
+
+def install_agy(script):
+    target = HOME / '.local/bin/agy'
+    if target.exists() or target.is_symlink():
+        raise SafeError('Existing agy could not be verified; preserved')
+    for route in routes():
+        # Isolate the official installer's cache and shell edits on each attempt.
+        with tempfile.TemporaryDirectory(prefix='.agy-', dir=str(target.parent)) as temp:
+            path = Path(temp) / 'install.sh'
+            atomic_write(path, script, mode=0o700)
+            env = installer_env(route)
+            env['HOME'] = temp
+            try:
+                result = run(['bash', str(path), '--dir', temp], timeout=180, env=env)
+            except subprocess.TimeoutExpired:
+                continue
+            candidate = Path(temp) / 'agy'
+            if result.returncode or candidate.is_symlink() or not candidate.is_file():
+                continue
+            actual = version(str(candidate))
+            if actual:
+                # Publish only a working binary, without replacing a concurrent install.
+                os.link(candidate, target)
+                return {'path': str(target), 'version': actual, 'action': 'installed'}
+    raise SafeError('Google Antigravity CLI installation failed; see references/upstream.md')
+
+
 def install_cli_script(name):
     if platform.machine().lower() not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
         raise SafeError('Official native CLI does not support this CPU architecture')
     if name == 'codex':
         urls = ['https://chatgpt.com/codex/install.sh',
                 'https://raw.githubusercontent.com/openai/codex/main/scripts/install/install.sh']
-    else:
+    elif name == 'claude':
         urls = ['https://claude.ai/install.sh']
+    elif name == 'agy':
+        urls = ['https://antigravity.google/cli/install.sh']
+    else:
+        raise SafeError('Unknown CLI installer')
     script = download(urls, limit=2 * 1024 * 1024)
     if not script.lstrip().startswith(b'#!'):
         raise SafeError('Official installer did not return a shell script')
+    if name == 'agy':
+        return install_agy(script)
     # Upstream scripts can modify startup files: back them up first.
     for path in (HOME / '.bashrc', HOME / '.profile', HOME / '.bash_profile', HOME / '.zshrc'):
         backup(path)
@@ -311,18 +352,16 @@ def install_cli_script(name):
         path = Path(temp) / 'install.sh'
         atomic_write(path, script, mode=0o700)
         for route in routes():
-            env = dict(os.environ, CODEX_NON_INTERACTIVE='true', CODEX_INSTALL_DIR=str(HOME / '.local/bin'))
-            for key in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
-                env.pop(key, None)
-            if route:
-                env.update(http_proxy=route, https_proxy=route, HTTP_PROXY=route, HTTPS_PROXY=route)
+            env = installer_env(route)
+            env.update(CODEX_NON_INTERACTIVE='true', CODEX_INSTALL_DIR=str(HOME / '.local/bin'))
             args = ['sh', str(path)] if name == 'codex' else ['bash', str(path), 'stable']
             # Codex's official installer retries its official GitHub release channel itself.
             try:
                 result = run(args, timeout=480, env=env)
                 command = shutil.which(name)
-                if result.returncode == 0 and command and version(command):
-                    return {'path': command, 'version': version(command), 'action': 'installed'}
+                actual = version(command) if result.returncode == 0 and command else None
+                if actual:
+                    return {'path': command, 'version': actual, 'action': 'installed'}
             except subprocess.TimeoutExpired:
                 continue
     raise SafeError('Official native installer failed; no login or permission settings changed')
@@ -608,6 +647,7 @@ test "$(locale charmap 2>/dev/null | tr '[:lower:]' '[:upper:]' | tr -d '-')" = 
 command -v codex >/dev/null && codex --version >/dev/null 2>&1 || exit 12
 command -v claude >/dev/null && claude --version >/dev/null 2>&1 || exit 13
 command -v cc-switch >/dev/null && cc-switch --version >/dev/null 2>&1 || exit 16
+command -v agy >/dev/null && agy --version >/dev/null 2>&1 || exit 17
 for c in proxy_on proxy_off proxy_help proxy_start proxy_stop proxy_restart proxy_status proxy_sub proxy_update proxy_clear proxy_codex proxy_nodes proxy_current proxy_select proxy_auto proxy_test proxy_ip quick_server_mirrors quick_server_hf_download; do
     command -v "$c" >/dev/null || exit 14
 done
@@ -652,6 +692,7 @@ def main():
         step('codex', lambda: install_cli('codex'))
         step('claude', lambda: install_cli('claude', args.claude_release_dir))
         step('cc-switch', install_cc_switch)
+        step('agy', lambda: install_cli('agy'))
         step('verification', verify)
     print('Private report: ' + str(CONFIG / 'report.json'))
     print('Import subscription: ~/proxy_import.sh')

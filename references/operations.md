@@ -49,4 +49,4 @@ bash -n scripts/bootstrap.sh
 bash -n scripts/proxy.sh
 ~~~
 
-设置 `MIHOMO_TEST_BINARY` 为本机官方核心的绝对路径，可验证真实 provider 解析、节点测速、事务回滚和订阅清理。部署后从新的 SSH 和目标默认 Shell 核对 `codex --version`、`claude --version`、`cc-switch --version`、`proxy_status` 和 `quick_server_mirrors check`。有订阅时加测 `proxy_ip`，修复 Codex 时加测普通 `codex` 的真实启动。
+设置 `MIHOMO_TEST_BINARY` 为本机官方核心的绝对路径，可验证真实 provider 解析、节点测速、事务回滚和订阅清理。部署后从新的 SSH 和目标默认 Shell 核对 `codex --version`、`claude --version`、`agy --version`、`cc-switch --version`、`proxy_status` 和 `quick_server_mirrors check`。有订阅时加测 `proxy_ip`，修复 Codex 时加测普通 `codex` 的真实启动。
