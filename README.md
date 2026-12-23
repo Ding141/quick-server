@@ -28,6 +28,8 @@ $quick-server 通过 SSH 连接 gpu-dev，配置并验证 Linux AI 开发环境�
 
 仓库已经在服务器上时，可在仓库根目录运行 `bash scripts/bootstrap.sh`。重跑会重新应用并检查软件源。退出码 `2` 表示有项目待处理，结果记录在服务器的 `~/.config/quick-server/report.json`。
 
+软件优先由目标服务器通过官方源、可信镜像或已有代理下载。远端可用渠道都失败后，才由本机中转缺少的文件。中转优先使用 SSH 二进制流，本机不安装服务器软件，也不保留中转包。[中转与清理](references/upstream.md#中转与清理)
+
 新开远端终端验证以下入口。
 
 ~~~bash
@@ -39,7 +41,7 @@ proxy_status
 quick_server_mirrors check
 ~~~
 
-Google Antigravity CLI 使用 [Google 官方安装器](https://antigravity.google/docs/getting-started/?tab=cli)，通过版本检查后安装到服务器的 `~/.local/bin/agy`。部署不会发起账号登录。若 Google 下载较慢，可按 [agy 下载回退](references/upstream.md#agy-下载回退) 处理。
+Google Antigravity CLI 使用 [Google 官方安装器](https://antigravity.google/docs/getting-started/?tab=cli)，通过版本检查后安装到服务器的 `~/.local/bin/agy`。部署不会发起账号登录。若远端安装失败，可按 [agy 下载回退](references/upstream.md#agy-下载回退) 处理。
 
 CC Switch CLI 默认下载适合服务器架构的官方 Linux musl 发布包，核对 SHA-256 后安装到 `~/.local/bin/cc-switch`。运行 `cc-switch` 打开交互界面，账号与供应商设置可在里面管理。 [CC Switch CLI 中文文档](https://github.com/SaladDay/cc-switch-cli/blob/main/README_ZH.md)
 

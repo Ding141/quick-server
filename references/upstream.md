@@ -10,22 +10,29 @@
 - Hugging Face 公开下载可使用 AutoDL 文档列出的公开镜像。Quick Server 将该端点限制在单次匿名 `hf download` 进程。 [AutoDL 学术资源加速](https://www.autodl.com/docs/network_turbo/) · [Hugging Face 令牌环境变量](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)
 - 配置优先级：[uv](https://docs.astral.sh/uv/concepts/configuration-files/)、[pip](https://pip.pypa.io/en/stable/topics/configuration/)、[npm](https://docs.npmjs.com/cli/configuring-npm/npmrc)、[Hugging Face](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)。
 
+## 中转与清理
+
+1. 逐个文件判断。优先复用服务器上已校验的文件，在服务器尝试官方源、适用的可信镜像和已有可用代理。单个地址失败或本机网速更快都不足以改用本机。校验失败时停止使用该文件并核对来源。
+2. 远端渠道都失败或超时后，只中转缺少的文件。若仅缺清单或签名，补齐后继续让服务器下载大包。按服务器架构选包，在远端私有临时目录校验官方摘要或签名后再安装。
+3. 本机优先用下载进程的二进制标准输出直接接入 `ssh -T` 的标准输入，检查两个进程的退出码。在 Windows 上可用 Python `subprocess` 的字节管道，避免 PowerShell 文本管道转换二进制内容。远端先写临时文件，传输不完整时不可执行。
+4. 确实需要 SCP 时，在本机使用本次专用的私有临时目录。用 `finally` 或等效机制处理成功、失败和取消，清理本次创建的安装包、脚本、清单、缓存和半成品，核实两端临时目录已清除。异常中断后先核对遗留路径，不清空共享缓存或删除已有文件。若清理失败，明确报告残留路径。
+
 ## agy 下载回退
 
 优先使用 [Google Antigravity CLI 官方安装脚本](https://antigravity.google/cli/install.sh)。脚本按 Linux 架构选择版本，要求 glibc。Quick Server 对每条网络路径的安装过程限时 180 秒。失败时查看报告的 `agy` 项，其他 CLI 的安装结果会保留。
 
-若服务器下载大文件过慢，可从能访问 Google 的本机中转 Linux 包。只在目标服务器上解包、安装和执行。
+若安装器超时，先在服务器按清单重试，可用时尝试断点续传、可信镜像或已有代理。仍无法取得文件时按[中转与清理](#中转与清理)处理。
 
 1. 从当前官方脚本读取 `DOWNLOAD_BASE_URL`。在服务器获取该地址下的 `/manifests/linux_amd64.json`（x86_64）或 `/manifests/linux_arm64.json`（aarch64），保留清单中的 `version`、`url`、`sha512`。
-2. 用清单的 HTTPS 地址下载原始包，通过 SCP 传到服务器私有临时目录。用 `sha512sum` 与服务器取得的清单比对。校验不符时停止，重新核对发布版本。
+2. 在服务器用清单的 HTTPS 地址下载原始包。无论通过哪个渠道取得，都在远端用 `sha512sum` 与官方清单比对。校验不符时停止，重新核对发布版本。
 3. 对 `.tar.gz` 包仅解出 `antigravity` 普通文件，单文件发布则直接使用已校验的二进制。加执行权限，核对 `--version` 和清单版本。目标不存在时将其安装为 `~/.local/bin/agy`，运行 `agy install --dir "$HOME/.local/bin"`，跳过登录。
 4. 重跑 `bootstrap.sh` 复用已安装的版本并刷新报告。在新 SSH 终端运行 `agy --version`，清理本次中转文件。
 
 ## Claude Code 签名清单回退
 
-当远端连不上 Anthropic CDN 的元数据时，在能访问官方源的本机建临时目录。先取稳定版号，再下载下表中对应的文件。使用完整 HTTPS URL，保持签名清单和签名文件的原始字节。
+在远端私有临时目录准备以下文件。先取稳定版号，再按版本获取元数据。使用完整 HTTPS URL，保持签名清单和签名文件的原始字节。服务器无法取得的文件按[中转与清理](#中转与清理)处理。
 
-| 本地文件名 | 官方来源 |
+| 远端文件名 | 官方来源 |
 | --- | --- |
 | `version.txt` | `https://downloads.claude.ai/claude-code-releases/stable` |
 | `manifest.json` | `https://downloads.claude.ai/claude-code-releases/<版本>/manifest.json` |
@@ -33,7 +40,7 @@
 | `claude-code.asc` | `https://downloads.claude.ai/keys/claude-code.asc` |
 | `claude`（可选） | `https://downloads.claude.ai/claude-code-releases/<版本>/<目标平台>/claude` |
 
-目标平台按远端确定，包括 `linux-x64`、`linux-arm64` 及其 `-musl` 变体。若远端连不上 npm 注册表，也一起上传 `claude`。若远端可以访问 `registry.npmjs.org`，可以只传上面四个元数据文件，让安装器获取同版本官方平台包。安装器在临时 GPG keyring 中校验 Anthropic 的签名，再用清单校验原生二进制。执行目标机器上的命令后，验证 `claude --version`，清理本次创建的本机与远端临时文件。
+目标平台按远端确定，包括 `linux-x64`、`linux-arm64` 及其 `-musl` 变体。先用前四个文件运行下方命令，让服务器从官方 CDN、npm 或 npmmirror 获取对应版本。远端下载渠道都失败后，才中转可选的 `claude` 二进制并重跑。安装器在临时 GPG keyring 中校验 Anthropic 签名，再用清单校验二进制。安装后验证 `claude --version`。
 
 在远端运行以下命令。
 

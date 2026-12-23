@@ -8,7 +8,7 @@
 
 ## VS Code Remote-SSH 排查
 
-查看本机 **输出 → Remote - SSH**，记录版本提交号、目标架构和日志所在阶段。Exec Server 启动器与完整服务端可能分别走本机传输和远端下载。优先复用该提交已经安装的缓存。确认本机更快时，按需使用 `remote.SSH.localServerDownload`，测试同版本包的传输时间，清理本次创建的本机临时包。 [Remote-SSH 官方文档](https://code.visualstudio.com/docs/remote/ssh) · [Exec Server 排查](https://github.com/microsoft/vscode-remote-release/wiki/Remote-SSH-troubleshooting)
+查看本机 **输出 → Remote - SSH**，记录版本提交号、目标架构和日志所在阶段。优先复用服务器上该提交的已安装版本。缺少组件时先让服务器下载，远端可用渠道都失败后才考虑 `remote.SSH.localServerDownload`，并按[中转与清理](upstream.md#中转与清理)核对本次临时包。 [Remote-SSH 官方文档](https://code.visualstudio.com/docs/remote/ssh) · [Exec Server 排查](https://github.com/microsoft/vscode-remote-release/wiki/Remote-SSH-troubleshooting)
 
 日志出现 `Found running server` 后停在 `Installing extensions...` 时，检查 `remote.SSH.defaultExtensions`、远端扩展宿主及目标机能否下载扩展。修改范围以当前主机为准。 [自动安装扩展](https://code.visualstudio.com/docs/remote/ssh#_always-installed-extensions)
 
@@ -49,4 +49,6 @@ bash -n scripts/bootstrap.sh
 bash -n scripts/proxy.sh
 ~~~
 
-设置 `MIHOMO_TEST_BINARY` 为本机官方核心的绝对路径，可验证真实 provider 解析、节点测速、事务回滚和订阅清理。部署后从新的 SSH 和目标默认 Shell 核对 `codex --version`、`claude --version`、`agy --version`、`cc-switch --version`、`proxy_status` 和 `quick_server_mirrors check`。有订阅时加测 `proxy_ip`，修复 Codex 时加测普通 `codex` 的真实启动。
+在目标 Linux 服务器将 `MIHOMO_TEST_BINARY` 指向已安装的官方核心，可验证真实 provider 解析、节点测速、事务回滚和订阅清理。服务器部署和验收不运行 Windows 专用的 `tests/download_mihomo.py`，以免在本机留下测试程序。
+
+部署后从新的 SSH 和目标默认 Shell 核对 `codex --version`、`claude --version`、`agy --version`、`cc-switch --version`、`proxy_status` 和 `quick_server_mirrors check`。有订阅时加测 `proxy_ip`，修复 Codex 时加测普通 `codex` 的真实启动。

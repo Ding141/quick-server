@@ -384,18 +384,22 @@ def verify_claude_manifest(stage, key, manifest, signature):
 
 
 def extract_claude_npm(release, target_platform, binary):
+    from mirrors import NPM, NPM_MIRROR
+
     name = 'claude-code-' + target_platform
     package = '@anthropic-ai/' + name
-    registry = 'https://registry.npmjs.org'
-    metadata = json.loads(download([f'{registry}/@anthropic-ai%2F{name}/{release}'], limit=2 * 1024 * 1024))
-    tarball = f'{registry}/{package}/-/{name}-{release}.tgz'
+    # Try each file on the server. The extracted binary must still match Anthropic's signed manifest.
+    registries = (NPM, NPM_MIRROR)
+    urls = [f'{registry}/@anthropic-ai%2F{name}/{release}' for registry in registries]
+    metadata = json.loads(download(urls, limit=2 * 1024 * 1024))
+    tarballs = [f'{registry}/{package}/-/{name}-{release}.tgz' for registry in registries]
     dist = metadata.get('dist', {})
-    if metadata.get('name') != package or metadata.get('version') != release or dist.get('tarball') != tarball:
+    if metadata.get('name') != package or metadata.get('version') != release or dist.get('tarball') not in tarballs:
         raise SafeError('Unexpected official Claude npm platform package metadata')
     integrity = dist.get('integrity', '')
     if not isinstance(integrity, str) or not any(item.startswith('sha512-') for item in integrity.split()):
         raise SafeError('Official Claude npm platform package is missing SHA-512 integrity')
-    data = download([tarball], limit=CLAUDE_ASSET_LIMIT)
+    data = download(tarballs, limit=CLAUDE_ASSET_LIMIT)
     actual = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode('ascii')
     if actual not in integrity.split():
         raise SafeError('Claude npm platform package integrity check failed')

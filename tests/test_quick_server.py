@@ -539,6 +539,21 @@ chmod +x "$2/agy"
                 setup.extract_claude_npm('2.1.0', 'linux-x64', binary)
             self.assertEqual(binary.read_bytes(), asset)
 
+            # The server can still retrieve both files when the primary registry is unreachable.
+            binary.unlink()
+            primary = metadata['dist']['tarball']
+            mirror = primary.replace(mirrors.NPM, mirrors.NPM_MIRROR)
+            metadata['dist']['tarball'] = mirror
+            with mock.patch.object(setup, 'routes', return_value=[None]), \
+                 mock.patch.object(setup, 'fetch', side_effect=[
+                     common.SafeError('unreachable'), json.dumps(metadata).encode(),
+                     common.SafeError('timeout'), tar]) as fetch:
+                setup.extract_claude_npm('2.1.0', 'linux-x64', binary)
+            self.assertEqual(binary.read_bytes(), asset)
+            path = '/@anthropic-ai%2Fclaude-code-linux-x64/2.1.0'
+            self.assertEqual([call.args[0] for call in fetch.call_args_list],
+                             [mirrors.NPM + path, mirrors.NPM_MIRROR + path, primary, mirror])
+
     def test_local_claude_bundle_reaches_the_signed_binary_installer_without_network(self):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / 'bundle'
